@@ -19,6 +19,9 @@ function loadApp() {
     module: { exports: {} },
     atob,
     require(name) {
+      if (name === "./Interface.jsx") return { Icon: () => null, Brand: () => null, FallbackImage: () => null };
+      if (name === "./ScreeningControls.jsx") return { ScreeningControls: () => null };
+      if (name === "./PhotoCollection.jsx") return { PhotoCollection: () => null };
       if (name === "react/jsx-runtime") return { jsx: () => null, jsxs: () => null };
       if (name === "react") return {
         useRef: (value) => ({ current: value === null ? video : value }),

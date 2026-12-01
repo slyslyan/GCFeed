@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { Brand, Icon, FallbackImage } from "./Interface.jsx";
+import { PhotoCollection } from "./PhotoCollection.jsx";
+import { ScreeningControls } from "./ScreeningControls.jsx";
+
 const TOKEN_KEY = "gcfeed.accessToken";
 const USER_KEY = "gcfeed.user";
 const PUBLIC_PROFILE_KEY = "gcfeed.publicProfiles";
@@ -11,25 +15,15 @@ const DEFAULT_PLAYBACK_CONFIG = {
   buffer_ms: 1200
 };
 const FEED_SCENES = [
-  { key: "timeline", label: "最新视频", route: "/timeline", icon: "home" },
-  { key: "recommend", label: "推荐流", route: "/recommend", icon: "auto_awesome" },
-  { key: "following", label: "关注流", route: "/following", icon: "subscriptions" },
+  { key: "timeline", label: "发现", route: "/timeline", icon: "explore" },
+  { key: "recommend", label: "为你推荐", route: "/recommend", icon: "auto_awesome" },
+  { key: "following", label: "正在关注", route: "/following", icon: "subscriptions" },
   { key: "hot", label: "热门榜单", route: "/hotfeed", icon: "local_fire_department" }
 ];
 
 const image = {
-  currentUser:
-    "https://lh3.googleusercontent.com/aida-public/AB6AXuAEH5ZNpPdQoO7Qiy3CGshEypK0dp1HFeVoZ1TAHDLhfcvYMg_js-k2rhBTIPpqMjs6GQpIgKMnUhIu0tY_QYUCTocPD70FDbGWYmHI25NPQ1Quod_7Ssaq0ICv7vvwNephDLNouriPhG7ubVy8GZKbFP9Qi-2yLe2mzST0t9Vfygo2jvgiHITh11LVRZ2ZTcE3nmySn6ZMnpqONtz0zbaKbQMLsDNfR-5smwYHCQLvdp6U5U2-OW_kZS1P6U9vR_PN9Ey84a1VDgRZ",
-  stage:
-    "https://lh3.googleusercontent.com/aida-public/AB6AXuBoRvSlHsGSK5JYfx8r7praM2C7qfaT8MA3oCiEBrp2qR1Ew_d_BBW1bayhxrA9QACs__BYjSfSKuyEvZcT0YtXO8fuXj8VQ2YLiuTimXER4hQXjdpWsSohnXC6O_Q_Ax3IYrf6kxn3pfnf3gbpdpHg6Z_gBGl-pwwh9QZ1MJMCDFNOgDIYu6YlIUcGa_f9muHACh25ulddKdk1mb9Ml2sMhagIzsTCt5xLaDwtQUM8HjhIkIrThVgRoRpajSVgMilICEgR6TB1uoLn",
-  vertical:
-    "https://lh3.googleusercontent.com/aida-public/AB6AXuAqJ-TzzKMaUW37h8FSVT6sySUyelD9iqAXQM8_V6Ynq8kYCFHFl-i5bCoymxVX4HRAhhWgD59axTWzgDp0cHyhyxghctwlas-jU5GyIstMv9SFzSLAx6tbBm85-yYz-578vmofewsYO3GeSOn7DOfZehI-h4AYI4TVeLPJp1t2qRfNFfYVTM6wFRmrN6KpTsUf-i1KDnFjGY0jsdTWvNSWT4ESDCXtOBQ9aWp9AzFdF4KNeN2DiNc5TqpFDECYEYYb8xODhOueWS1n",
-  creator:
-    "https://lh3.googleusercontent.com/aida-public/AB6AXuCIV1PKtZYRoVkb2NMSoMUWK2b4z4ud3anAMawRZcTvvO65A3fdP_VxZ-SKBjbFmKTXq8K4_5u7hDf1HFGvgAeGcRLain2KtgULNWhuvqWY6DarBw00-1b5W5FbUG65hymKyOYSaKWWhutXHzhRpe9P6PtNySTafG8eHDMWiY3Nd98DFbfRucptBxPPwEiuHqa25JIulogR7d149IxiPQBll9Cj5SbLwJJHMJwyYDdjLt6Xeb3SxzEo_wXQRoy_1ygtQV0BrhnwB-Gc",
-  elena:
-    "https://lh3.googleusercontent.com/aida-public/AB6AXuCfqKNkFePsMLBDZYqyGujFrw7aFgKuMbRmsfxl2RU6YwArmAMkd2WUVUnThLXS1IZ06GUZtBEwByaBo_gZorXeQZDI80CTTRv_UVwE8zOrSzQcYoPs610EFhylJndZzJdHfZ_baQVq05Jrr2nIs7XAaPX61Z2ztTTJW_J15FaeL8r-SltWdmFelv1138YY_ZzeCtPYBsTCVFSJ4jCOoKS346foSAxivJV0V-VKDfC87OD2aNJvmJUGF28t-s9gS2MaTUjbEeLcHAmt",
-  marcus:
-    "https://lh3.googleusercontent.com/aida-public/AB6AXuB7uaOE97IUWoZ4UATBaoSTyBJZUmaVDIznnBD7dhe-84PxZmlZ1V8lAgzaub9vACzqMryk0r96bzhbWPWr4VFjb6IQKxipytjB0_hO7yATBoAmjoMitTHcKYf-KgpXjA0_I4DP8Kym-JYSOhbsDxtiwXkZk1KHPGMerpuvZm24J8JkfExcRH-_8MFsLcGC6tkPin9XxwLp41Hu7yaTCJ6G2--rRM8JW2W9wtB0kXH3sn6754xv94qNtJNdCnyg7cpmz7tbIePycKd5"
+  currentUser: "/media/avatar.svg",
+  stage: "/media/cover.svg"
 };
 
 const emptyProfile = {
@@ -65,13 +59,10 @@ function App() {
 
   useEffect(() => {
     if (route === "/") {
-      navigate(token ? "/recommend" : "/timeline", setRoute);
+      navigate(token ? "/recommend" : "/timeline", setRoute, true);
     }
-    if ((route === "/profile" || route === "/me") && !(token && user)) {
-      navigate("/timeline", setRoute);
-    }
-    if (route === "/messages" && !(token && user)) {
-      navigate("/auth", setRoute);
+    if ((route === "/profile" || route === "/messages") && !(token && user)) {
+      navigate("/auth", setRoute, true);
     }
   }, [route, token, user]);
 
@@ -122,552 +113,117 @@ function App() {
     [token, user]
   );
 
-  if (route === "/auth" || route === "/login") {
-    return <LoginPage session={session} onNavigate={(path) => navigate(path, setRoute)} />;
-  }
+  const onNavigate = useCallback(path => navigate(path, setRoute), []);
+  if (route === "/auth" || ((route === "/profile" || route === "/messages") && !(token && user))) return <LoginPage session={session} onNavigate={onNavigate} />;
 
-  if (route === "/profile" || route === "/me") {
-    return (
-      <AppShell
-        user={user}
-        route={route}
-        authenticated={Boolean(token && user)}
-        unreadCount={unreadCount}
-        onNavigate={(path) => navigate(path, setRoute)}
-        onLogout={() => logout(session, setRoute)}
-      >
-        <ProfilePage session={session} onNavigate={(path) => navigate(path, setRoute)} />
-      </AppShell>
-    );
+  const userID = publicUserIDFromRoute(route);
+  let page;
+  if (route === "/profile") page = <ProfilePage session={session} onNavigate={onNavigate} />;
+  else if (userID > 0) page = <PublicProfilePage key={userID} userID={userID} onNavigate={onNavigate} />;
+  else if (route === "/upload") page = <UploadPage session={session} onNavigate={onNavigate} />;
+  else if (route === "/messages") page = <MessagesPage session={session} onNavigate={onNavigate} onUnreadChange={refreshUnreadCount} unreadCount={unreadCount} />;
+  else {
+    const scene = feedSceneFromRoute(route === "/" && token ? "/recommend" : route);
+    page = <FeedPage key={scene} feedScene={scene} session={session} onNavigate={onNavigate} />;
   }
-
-  const publicUserID = publicUserIDFromRoute(route);
-  if (publicUserID > 0) {
-    return (
-      <AppShell
-        user={user}
-        route={route}
-        authenticated={Boolean(token && user)}
-        unreadCount={unreadCount}
-        onNavigate={(path) => navigate(path, setRoute)}
-        onLogout={() => logout(session, setRoute)}
-      >
-        <PublicProfilePage userID={publicUserID} onNavigate={(path) => navigate(path, setRoute)} />
-      </AppShell>
-    );
-  }
-
-  if (route === "/upload") {
-    return (
-      <AppShell
-        user={user}
-        route={route}
-        authenticated={Boolean(token && user)}
-        unreadCount={unreadCount}
-        onNavigate={(path) => navigate(path, setRoute)}
-        onLogout={() => logout(session, setRoute)}
-      >
-        <UploadPage session={session} onNavigate={(path) => navigate(path, setRoute)} />
-      </AppShell>
-    );
-  }
-
-  if (route === "/messages") {
-    return (
-      <AppShell
-        user={user}
-        route={route}
-        authenticated={Boolean(token && user)}
-        unreadCount={unreadCount}
-        onNavigate={(path) => navigate(path, setRoute)}
-        onLogout={() => logout(session, setRoute)}
-      >
-        <MessagesPage session={session} onNavigate={(path) => navigate(path, setRoute)} onUnreadChange={refreshUnreadCount} />
-      </AppShell>
-    );
-  }
-
-  return (
-    <AppShell
-      user={user}
-      route={route}
-      authenticated={Boolean(token && user)}
-      unreadCount={unreadCount}
-      onNavigate={(path) => navigate(path, setRoute)}
-      onLogout={() => logout(session, setRoute)}
-    >
-      <FeedPage feedScene={feedSceneFromRoute(route)} session={session} onNavigate={(path) => navigate(path, setRoute)} />
-    </AppShell>
-  );
+  return <AppShell user={user} route={route} authenticated={Boolean(token && user)} unreadCount={unreadCount} onNavigate={onNavigate} onLogout={() => logout(session, setRoute)}>{page}</AppShell>;
 }
 
 function LoginPage({ session, onNavigate }) {
   const [mode, setMode] = useState("login");
   const [form, setForm] = useState({ account: "", password: "", nickname: "" });
+  const [showPassword, setShowPassword] = useState(false);
   const [message, setMessage] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const registering = mode === "register";
 
-  // JudgeX-style character animation state
-  const [mouseX, setMouseX] = useState(0);
-  const [mouseY, setMouseY] = useState(0);
-  const [showPassword, setShowPassword] = useState(false);
-  const [isTyping, setIsTyping] = useState(false);
-  const [isPurpleBlinking, setIsPurpleBlinking] = useState(false);
-  const [isBlackBlinking, setIsBlackBlinking] = useState(false);
-  const [isPurplePeeking, setIsPurplePeeking] = useState(false);
-  const [isLookingAtEachOther, setIsLookingAtEachOther] = useState(false);
-
-  const purpleRef = useRef(null);
-  const blackRef = useRef(null);
-  const yellowRef = useRef(null);
-  const orangeRef = useRef(null);
-  const purpleBlinkTimer = useRef(null);
-  const blackBlinkTimer = useRef(null);
-  const peekTimer = useRef(null);
-
-  function calcCharacterPos(ref) {
-    if (!ref?.current) return { faceX: 0, faceY: 0, bodySkew: 0 };
-    const rect = ref.current.getBoundingClientRect();
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 3;
-    const dx = mouseX - cx;
-    const dy = mouseY - cy;
-    return {
-      faceX: Math.max(-15, Math.min(15, dx / 20)),
-      faceY: Math.max(-10, Math.min(10, dy / 30)),
-      bodySkew: Math.max(-6, Math.min(6, -dx / 120))
-    };
-  }
-
-  // blink timers
   useEffect(() => {
-    function schedulePurpleBlink() {
-      purpleBlinkTimer.current = setTimeout(() => {
-        setIsPurpleBlinking(true);
-        setTimeout(() => {
-          setIsPurpleBlinking(false);
-          schedulePurpleBlink();
-        }, 150);
-      }, Math.random() * 4000 + 3000);
-    }
-    function scheduleBlackBlink() {
-      blackBlinkTimer.current = setTimeout(() => {
-        setIsBlackBlinking(true);
-        setTimeout(() => {
-          setIsBlackBlinking(false);
-          scheduleBlackBlink();
-        }, 150);
-      }, Math.random() * 4000 + 3000);
-    }
-    schedulePurpleBlink();
-    scheduleBlackBlink();
-    return () => {
-      clearTimeout(purpleBlinkTimer.current);
-      clearTimeout(blackBlinkTimer.current);
-    };
-  }, []);
-
-  // mouse tracking
-  useEffect(() => {
-    function onMouseMove(e) {
-      setMouseX(e.clientX);
-      setMouseY(e.clientY);
-    }
-    window.addEventListener("mousemove", onMouseMove);
-    return () => window.removeEventListener("mousemove", onMouseMove);
-  }, []);
-
-  // typing → characters look at each other
-  useEffect(() => {
-    if (isTyping) {
-      setIsLookingAtEachOther(true);
-      const t = setTimeout(() => setIsLookingAtEachOther(false), 800);
-      return () => clearTimeout(t);
-    } else {
-      setIsLookingAtEachOther(false);
-    }
-  }, [isTyping]);
-
-  // password peek scheduling
-  useEffect(() => {
-    if (form.password.length > 0 && showPassword) {
-      function schedulePeek() {
-        peekTimer.current = setTimeout(() => {
-          setIsPurplePeeking(true);
-          setTimeout(() => {
-            setIsPurplePeeking(false);
-            schedulePeek();
-          }, 800);
-        }, Math.random() * 3000 + 2000);
-      }
-      schedulePeek();
-      return () => clearTimeout(peekTimer.current);
-    } else {
-      clearTimeout(peekTimer.current);
-      setIsPurplePeeking(false);
-    }
-  }, [form.password, showPassword]);
+    document.title = `${registering ? "创建账号" : "登录"} · GCFeed`;
+  }, [registering]);
 
   async function handleSubmit(event) {
     event.preventDefault();
+    if (submitting) return;
     setSubmitting(true);
     setMessage("");
+    let created = false;
     try {
-      if (mode === "register") {
+      if (registering) {
         await apiRequest("/api/users", {
           method: "POST",
-          body: {
-            account: form.account.trim(),
-            password: form.password,
-            nickname: form.nickname.trim()
-          }
+          body: { account: form.account.trim(), password: form.password, nickname: form.nickname.trim() }
         });
+        created = true;
       }
-      const tokenResponse = await apiRequest("/api/sessions", {
+      const { access_token: accessToken } = await apiRequest("/api/sessions", {
         method: "POST",
-        body: {
-          account: form.account.trim(),
-          password: form.password
-        }
+        body: { account: form.account.trim(), password: form.password }
       });
-      const accessToken = tokenResponse.access_token;
       const profile = await apiRequest("/api/users/me", { token: accessToken });
       session.setAuth(accessToken, profile);
       onNavigate("/recommend");
     } catch (error) {
-      setMessage(error.message || "登录失败，请检查账号与密码");
+      if (created) setMode("login");
+      setMessage(created ? "账号已创建，请重新登录。" : error.message || (registering ? "注册失败，请再试一次。" : "登录失败，请检查账号和密码。"));
     } finally {
       setSubmitting(false);
     }
   }
 
-  const purplePos = calcCharacterPos(purpleRef);
-  const blackPos = calcCharacterPos(blackRef);
-  const yellowPos = calcCharacterPos(yellowRef);
-  const orangePos = calcCharacterPos(orangeRef);
-
-  const passwordHasContent = form.password.length > 0;
-  const hidePassword = passwordHasContent && !showPassword;
-
   return (
     <main className="auth-page">
-      <section className="auth-characters" aria-label="GCFeed Characters">
-        <div className="auth-characters-logo">
-          <div className="auth-characters-logo-icon">
-            <span className="material-symbols-outlined">auto_awesome</span>
-          </div>
-          <span>GCFeed</span>
-        </div>
-
-        <div className="auth-characters-stage">
-          <div className="auth-characters-container">
-            {/* Purple */}
-            <div
-              ref={purpleRef}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: "70px",
-                width: "180px",
-                height: isTyping || hidePassword ? "440px" : "400px",
-                backgroundColor: "#6C3FF5",
-                borderRadius: "10px 10px 0 0",
-                zIndex: 1,
-                transform: showPassword && passwordHasContent
-                  ? "skewX(0deg)"
-                  : isTyping || hidePassword
-                    ? `skewX(${(purplePos.bodySkew || 0) - 12}deg) translateX(40px)`
-                    : `skewX(${purplePos.bodySkew || 0}deg)`,
-                transformOrigin: "bottom center",
-                transition: "all 0.7s ease-in-out"
-              }}
-            >
-              <div
-                style={{
-                  position: "absolute",
-                  display: "flex",
-                  gap: "32px",
-                  left: showPassword && passwordHasContent ? "20px" : isLookingAtEachOther ? "55px" : `${45 + purplePos.faceX}px`,
-                  top: showPassword && passwordHasContent ? "35px" : isLookingAtEachOther ? "65px" : `${40 + purplePos.faceY}px`,
-                  transition: "all 0.7s ease-in-out"
-                }}
-              >
-                {[0, 1].map((k) => (
-                  <div
-                    key={k}
-                    style={{
-                      width: "18px",
-                      height: isPurpleBlinking ? "2px" : "18px",
-                      borderRadius: "50%",
-                      backgroundColor: "#fff",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      overflow: "hidden",
-                      transition: "all 0.15s"
-                    }}
-                  >
-                    {!isPurpleBlinking && (
-                      <div
-                        style={{
-                          width: "7px",
-                          height: "7px",
-                          borderRadius: "50%",
-                          backgroundColor: "#2D2D2D",
-                          transform: showPassword && passwordHasContent
-                            ? `translate(${isPurplePeeking ? 4 : -4}px, ${isPurplePeeking ? 5 : -4}px)`
-                            : isLookingAtEachOther ? "translate(3px, 4px)" : "translate(0, 0)",
-                          transition: "transform 0.1s ease-out"
-                        }}
-                      />
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Black */}
-            <div
-              ref={blackRef}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: "240px",
-                width: "120px",
-                height: "310px",
-                backgroundColor: "#2D2D2D",
-                borderRadius: "8px 8px 0 0",
-                zIndex: 2,
-                transform: showPassword && passwordHasContent
-                  ? "skewX(0deg)"
-                  : isLookingAtEachOther
-                    ? `skewX(${(blackPos.bodySkew || 0) * 1.5 + 10}deg) translateX(20px)`
-                    : isTyping || hidePassword
-                      ? `skewX(${(blackPos.bodySkew || 0) * 1.5}deg)`
-                      : `skewX(${blackPos.bodySkew || 0}deg)`,
-                transformOrigin: "bottom center",
-                transition: "all 0.7s ease-in-out"
-              }}
-            >
-              <div
-                style={{
-                  position: "absolute",
-                  display: "flex",
-                  gap: "24px",
-                  left: showPassword && passwordHasContent ? "10px" : isLookingAtEachOther ? "32px" : `${26 + blackPos.faceX}px`,
-                  top: showPassword && passwordHasContent ? "28px" : isLookingAtEachOther ? "12px" : `${32 + blackPos.faceY}px`,
-                  transition: "all 0.7s ease-in-out"
-                }}
-              >
-                {[0, 1].map((k) => (
-                  <div
-                    key={k}
-                    style={{
-                      width: "16px",
-                      height: isBlackBlinking ? "2px" : "16px",
-                      borderRadius: "50%",
-                      backgroundColor: "#fff",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      overflow: "hidden",
-                      transition: "all 0.15s"
-                    }}
-                  >
-                    {!isBlackBlinking && (
-                      <div
-                        style={{
-                          width: "6px",
-                          height: "6px",
-                          borderRadius: "50%",
-                          backgroundColor: "#2D2D2D",
-                          transform: showPassword && passwordHasContent
-                            ? "translate(-4px, -4px)"
-                            : isLookingAtEachOther ? "translate(0, -4px)" : "translate(0, 0)",
-                          transition: "transform 0.1s ease-out"
-                        }}
-                      />
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Orange */}
-            <div
-              ref={orangeRef}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: "0px",
-                width: "240px",
-                height: "200px",
-                zIndex: 3,
-                backgroundColor: "#FF9B6B",
-                borderRadius: "120px 120px 0 0",
-                transform: showPassword && passwordHasContent ? "skewX(0deg)" : `skewX(${orangePos.bodySkew || 0}deg)`,
-                transformOrigin: "bottom center",
-                transition: "all 0.7s ease-in-out"
-              }}
-            >
-              <div
-                style={{
-                  position: "absolute",
-                  display: "flex",
-                  gap: "32px",
-                  left: showPassword && passwordHasContent ? "50px" : `${82 + (orangePos.faceX || 0)}px`,
-                  top: showPassword && passwordHasContent ? "85px" : `${90 + (orangePos.faceY || 0)}px`,
-                  transition: "all 0.2s ease-out"
-                }}
-              >
-                {[0, 1].map((k) => (
-                  <div
-                    key={k}
-                    style={{
-                      width: "12px",
-                      height: "12px",
-                      borderRadius: "50%",
-                      backgroundColor: "#2D2D2D",
-                      transform: showPassword && passwordHasContent ? "translate(-5px, -4px)" : "translate(0, 0)",
-                      transition: "transform 0.1s ease-out"
-                    }}
-                  />
-                ))}
-              </div>
-            </div>
-
-            {/* Yellow */}
-            <div
-              ref={yellowRef}
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: "310px",
-                width: "140px",
-                height: "230px",
-                zIndex: 4,
-                backgroundColor: "#E8D754",
-                borderRadius: "70px 70px 0 0",
-                transform: showPassword && passwordHasContent ? "skewX(0deg)" : `skewX(${yellowPos.bodySkew || 0}deg)`,
-                transformOrigin: "bottom center",
-                transition: "all 0.7s ease-in-out"
-              }}
-            >
-              <div
-                style={{
-                  position: "absolute",
-                  display: "flex",
-                  gap: "24px",
-                  left: showPassword && passwordHasContent ? "20px" : `${52 + (yellowPos.faceX || 0)}px`,
-                  top: showPassword && passwordHasContent ? "35px" : `${40 + (yellowPos.faceY || 0)}px`,
-                  transition: "all 0.2s ease-out"
-                }}
-              >
-                {[0, 1].map((k) => (
-                  <div
-                    key={k}
-                    style={{
-                      width: "12px",
-                      height: "12px",
-                      borderRadius: "50%",
-                      backgroundColor: "#2D2D2D",
-                      transform: showPassword && passwordHasContent ? "translate(-5px, -4px)" : "translate(0, 0)",
-                      transition: "transform 0.1s ease-out"
-                    }}
-                  />
-                ))}
-              </div>
-              <div
-                style={{
-                  position: "absolute",
-                  height: "4px",
-                  borderRadius: "2px",
-                  backgroundColor: "#2D2D2D",
-                  width: "80px",
-                  left: showPassword && passwordHasContent ? "10px" : `${40 + (yellowPos.faceX || 0)}px`,
-                  top: showPassword && passwordHasContent ? "88px" : `${88 + (yellowPos.faceY || 0)}px`,
-                  transition: "all 0.2s ease-out"
-                }}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="auth-characters-bottom">
-          <span>GCFeed Video Platform</span>
-        </div>
-      </section>
-
-      <section className="auth-form-panel">
+      <header className="auth-header">
+        <Brand />
+        <button className="auth-back" type="button" onClick={() => onNavigate("/timeline")}>
+          <Icon name="arrow_back" /> 返回发现
+        </button>
+      </header>
+      <div className="auth-art" aria-hidden="true">
+        <img src="/media/highlands.webp" alt="" />
+      </div>
+      <section className="auth-content" aria-labelledby="auth-title">
         <div className="auth-form-card">
-          <h1>GCFeed</h1>
-          <p className="auth-subtitle">{mode === "login" ? "请登录你的账号" : "创建一个新账号"}</p>
-
-          <form className="auth-form-new" onSubmit={handleSubmit}>
-            <div className="auth-field">
-              <label>用户名</label>
-              <input
-                value={form.account}
-                onChange={(event) => setForm({ ...form, account: event.target.value })}
-                placeholder="输入用户名"
-                autoComplete="off"
-                required
-                onFocus={() => setIsTyping(true)}
-                onBlur={() => setIsTyping(false)}
-              />
-            </div>
-
-            {mode === "register" && (
-              <div className="auth-field">
-                <label>昵称</label>
-                <input
-                  value={form.nickname}
-                  onChange={(event) => setForm({ ...form, nickname: event.target.value })}
-                  placeholder="输入昵称"
-                  autoComplete="off"
-                  required
-                />
-              </div>
+          <h1 id="auth-title">{registering ? "创建账号" : "登录 GCFeed"}</h1>
+          <div className="auth-mode-switch" role="group" aria-label="账号操作">
+            {["login", "register"].map((tab) => (
+              <button type="button" key={tab} aria-pressed={mode === tab} disabled={submitting}
+                onClick={() => {
+                  setMode(tab);
+                  setMessage("");
+                  setShowPassword(false);
+                }}>{tab === "login" ? "登录" : "注册"}</button>
+            ))}
+          </div>
+          <form className="account-form" onSubmit={handleSubmit}>
+            <label className="field-label">
+              <span>用户名</span>
+              <input value={form.account} autoComplete="username" autoCapitalize="none" spellCheck={false} required
+                placeholder="输入用户名" onChange={(event) => setForm({ ...form, account: event.target.value })} />
+            </label>
+            {registering && (
+              <label className="field-label">
+                <span>昵称</span>
+                <input value={form.nickname} autoComplete="nickname" required placeholder="希望大家怎么称呼你"
+                  onChange={(event) => setForm({ ...form, nickname: event.target.value })} />
+              </label>
             )}
-
-            <div className="auth-field">
-              <label>密码</label>
+            <div className="field-label">
+              <label htmlFor="auth-password">密码</label>
               <div className="auth-password-wrap">
-                <input
-                  value={form.password}
-                  onChange={(event) => setForm({ ...form, password: event.target.value })}
-                  placeholder="••••••••"
-                  type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
-                  required
-                />
-                <button
-                  type="button"
-                  className="auth-password-toggle"
-                  onClick={() => setShowPassword(!showPassword)}
-                  tabIndex={-1}
-                >
-                  <span className="material-symbols-outlined">
-                    {showPassword ? "visibility_off" : "visibility"}
-                  </span>
+                <input id="auth-password" type={showPassword ? "text" : "password"}
+                  autoComplete={registering ? "new-password" : "current-password"} value={form.password} required
+                  placeholder="输入密码" onChange={(event) => setForm({ ...form, password: event.target.value })} />
+                <button type="button" aria-label={showPassword ? "隐藏密码" : "显示密码"} aria-pressed={showPassword}
+                  onClick={() => setShowPassword((value) => !value)}>
+                  <Icon name={showPassword ? "visibility_off" : "visibility"} />
                 </button>
               </div>
             </div>
-
-            {message && <p className="auth-error-msg">{message}</p>}
-
-            <button type="submit" className="auth-submit" disabled={submitting}>
-              {submitting ? "提交中..." : mode === "login" ? "登录" : "注册并登录"}
+            {message && <p className="form-message" role="alert">{message}</p>}
+            <button className="page-primary" type="submit" disabled={submitting}>
+              {submitting ? "提交中…" : registering ? "注册并登录" : "登录账号"}
             </button>
           </form>
-
-          <div className="auth-mode-switch">
-            {mode === "login" ? (
-              <>还没有账号？<button type="button" onClick={() => { setMode("register"); setMessage(""); }}>注册</button></>
-            ) : (
-              <>已有账号？<button type="button" onClick={() => { setMode("login"); setMessage(""); }}>登录</button></>
-            )}
-          </div>
         </div>
       </section>
     </main>
@@ -675,85 +231,90 @@ function LoginPage({ session, onNavigate }) {
 }
 
 function AppShell({ children, user, route, authenticated, unreadCount, onNavigate, onLogout }) {
-  const displayUser = user || emptyProfile;
-  return (
-    <div className="app-shell">
-      <TopNav
-        user={displayUser}
-        authenticated={authenticated}
-        unreadCount={unreadCount}
-        onNavigate={onNavigate}
-        onLogout={onLogout}
-      />
-      <div className="app-body">
-        <aside className="sidebar">
-          {FEED_SCENES.map((scene) => (
-            <button
-              className={`sidebar-link ${route === scene.route ? "active" : ""}`}
-              key={scene.key}
-              onClick={() => onNavigate(scene.route)}
-            >
-              <span className="material-symbols-outlined filled">{scene.icon}</span>
-              <span>{scene.label}</span>
-            </button>
-          ))}
-          <button className={`sidebar-link ${route === "/messages" ? "active" : ""}`} onClick={() => onNavigate(authenticated ? "/messages" : "/auth")}>
-            <span className="material-symbols-outlined filled">notifications</span>
-            <span>消息</span>
-            {authenticated && unreadCount > 0 && <span className="nav-badge">{formatBadgeCount(unreadCount)}</span>}
-          </button>
-        </aside>
-        {children}
-      </div>
-    </div>
-  );
-}
+  const shortcuts = useRef(null);
+  const account = useRef(null);
+  const scene = FEED_SCENES.find(item => item.route === route);
+  const immersive = Boolean(scene || route === "/");
+  const title = scene?.label || ({ "/upload": "发布视频", "/messages": "消息中心", "/profile": "个人主页" }[route]) || "创作者主页";
+  const messagesLink = { label: "消息中心", route: "/messages", icon: "notifications" };
 
-function TopNav({ user, authenticated, unreadCount, onNavigate, onLogout }) {
-  return (
+  useEffect(() => {
+    document.title = `${title} · GCFeed`;
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    const baseColor = themeColor?.content;
+    if (themeColor && immersive) themeColor.content = "#151715";
+    window.scrollTo(0, 0);
+    if (account.current) account.current.open = false;
+    const closeAccount = event => {
+      if (!account.current?.contains(event.target)) account.current?.removeAttribute("open");
+    };
+    const closeOnEscape = event => {
+      if (event.key === "Escape" && account.current?.open) {
+        account.current.open = false;
+        account.current.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", closeAccount);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      if (themeColor) themeColor.content = baseColor;
+      document.removeEventListener("pointerdown", closeAccount);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [immersive, route, title]);
+
+  function renderLink(item) {
+    const active = route === item.route;
+    return <a key={item.route} href={item.route} className={`nav-link${active ? " active" : ""}`}
+      aria-current={active ? "page" : undefined} onClick={event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        onNavigate(!authenticated && item.route === "/messages" ? "/auth" : item.route);
+      }}>
+      <Icon name={item.icon} /><span>{item.label}</span>
+      {item.route === "/messages" && unreadCount > 0 && <small className="nav-badge">{formatBadgeCount(unreadCount)}</small>}
+    </a>;
+  }
+
+  return <div className={`app-shell${immersive ? " is-immersive" : ""}`}>
     <header className="top-nav">
-      <div className="top-left">
-        <button className="wordmark" onClick={() => onNavigate(authenticated ? "/recommend" : "/timeline")}>
-          GCFeed
-        </button>
-      </div>
-      <div className="top-center">
-        <label className="search-box">
-          <span className="material-symbols-outlined">search</span>
-          <input placeholder="搜索" />
-        </label>
-      </div>
-      <div className="top-actions">
-        <button className="upload-button" onClick={() => onNavigate(authenticated ? "/upload" : "/auth")}>
-          <span className="material-symbols-outlined">upload</span>
-          发布
-        </button>
-        <button className="icon-button badge-button" aria-label="通知" onClick={() => onNavigate(authenticated ? "/messages" : "/auth")}>
-          <span className="material-symbols-outlined">notifications</span>
-          {authenticated && unreadCount > 0 && <span className="nav-badge floating">{formatBadgeCount(unreadCount)}</span>}
-        </button>
-        <button
-          className={`avatar-button ${authenticated ? "" : "guest"}`}
-          onClick={() => onNavigate(authenticated ? "/profile" : "/auth")}
-          aria-label={authenticated ? "个人资料" : "登录"}
-        >
-          {authenticated ? (
-            <img src={user.avatar_url || image.currentUser} alt="" />
-          ) : (
-            <>
-              <span className="material-symbols-outlined">person</span>
-              <span>登录</span>
-            </>
-          )}
-        </button>
-        {authenticated && (
-          <button className="icon-button" onClick={onLogout} aria-label="退出登录">
-            <span className="material-symbols-outlined">logout</span>
+      <div className="masthead">
+        <button type="button" className="brand-home" aria-label="GCFeed 首页" onClick={() => onNavigate(authenticated ? "/recommend" : "/timeline")}><Brand /></button>
+        <nav className="channel-navigation" aria-label="主导航">{FEED_SCENES.map(renderLink)}</nav>
+        <div className="top-actions">
+          <button type="button" className="header-tool shortcut-trigger" aria-label="快捷键" title="快捷键"
+            onClick={() => shortcuts.current.showModal()}><Icon name="keyboard" /></button>
+          <a className="header-tool inbox-link" href={authenticated ? "/messages" : "/auth"}
+            aria-label={unreadCount > 0 ? `消息中心，${unreadCount} 条未读` : "消息中心"} title="消息中心"
+            aria-current={route === "/messages" ? "page" : undefined} onClick={event => {
+              if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              onNavigate(authenticated ? "/messages" : "/auth");
+            }}>
+            <Icon name="notifications" />{unreadCount > 0 && <span className="unread-dot" />}
+          </a>
+          <button type="button" className="upload-button" onClick={() => onNavigate(authenticated ? "/upload" : "/auth")}>
+            <Icon name="plus" />发布视频
           </button>
-        )}
+          {authenticated ? <details className="account-menu" ref={account}>
+            <summary aria-label="账户菜单"><FallbackImage fallback={image.currentUser} src={user.avatar_url} alt="" /><Icon name="expand_more" /></summary>
+            <div>
+              <strong>{user.nickname || user.account}</strong>
+              <button onClick={() => onNavigate("/profile")}><Icon name="person" />个人主页</button>
+              <button onClick={onLogout}><Icon name="logout" />退出登录</button>
+            </div>
+          </details> : <button type="button" className="login-button" onClick={() => onNavigate("/auth")}>登录</button>}
+        </div>
       </div>
     </header>
-  );
+    <div className="main-column">{children}</div>
+    <nav className="mobile-navigation" aria-label="底部导航">{[...FEED_SCENES, messagesLink].map(renderLink)}</nav>
+    <dialog className="shortcut-dialog" ref={shortcuts} aria-labelledby="shortcut-title" onClick={event => { if (event.target === shortcuts.current) shortcuts.current.close(); }}>
+      <div><header><h2 id="shortcut-title">播放器快捷键</h2><button type="button" className="circle-control" aria-label="关闭快捷键" onClick={() => shortcuts.current.close()}><Icon name="close" /></button></header>
+        <dl>{[["上一条", "↑ / K"], ["下一条", "↓ / J"], ["播放或暂停", "Space"], ["点赞", "L"], ["收藏", "F"], ["关注作者", "R"], ["打开评论", "C"]].map(([label, key]) => <div key={key}><dt>{label}</dt><dd><kbd>{key}</kbd></dd></div>)}</dl>
+      </div>
+    </dialog>
+  </div>;
 }
 
 function FeedPage({ feedScene, session, onNavigate }) {
@@ -762,26 +323,30 @@ function FeedPage({ feedScene, session, onNavigate }) {
   const [liked, setLiked] = useState({});
   const [favorited, setFavorited] = useState({});
   const [following, setFollowing] = useState({});
-  const [followBusyID, setFollowBusyID] = useState(0);
-  const [followError, setFollowError] = useState("");
+  const [interactions, setInteractions] = useState({});
+  const pendingInteractions = useRef(new Set());
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [comments, setComments] = useState([]);
   const [commentsState, setCommentsState] = useState("idle");
   const [commentsError, setCommentsError] = useState("");
   const [commentText, setCommentText] = useState("");
+  const commentRequest = useRef(0);
+  const commentSubmission = useRef(null);
+  const currentCommentThread = useRef("");
   const [feedState, setFeedState] = useState("loading");
-  const [feedError, setFeedError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [pageError, setPageError] = useState(false);
   const [nextCursor, setNextCursor] = useState("");
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [playbackConfig, setPlaybackConfig] = useState(DEFAULT_PLAYBACK_CONFIG);
   const [feedRequestID, setFeedRequestID] = useState("");
   const [swipe, setSwipe] = useState(null);
-  const wheelLocked = useRef(false);
+  const wheelGesture = useRef(null);
   const transitionTimer = useRef(null);
   const feedMainRef = useRef(null);
+  const pausedForLineup = useRef(null);
   const dragRef = useRef(null);
-  const swipeRef = useRef(null);
   const loadingMoreRef = useRef(false);
   const feedRequestIDRef = useRef("");
   const exposedRef = useRef(new Set());
@@ -795,7 +360,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
       setItems([]);
       setIndex(0);
       setCommentsOpen(false);
-      setFeedError("");
+      setPageError(false);
       setNextCursor("");
       setHasMore(false);
       setLoadingMore(false);
@@ -813,8 +378,13 @@ function FeedPage({ feedScene, session, onNavigate }) {
     setNextCursor("");
     setHasMore(false);
     setLoadingMore(false);
+    window.clearTimeout(transitionTimer.current);
+    setSwipe(null);
+    setIndex(0);
+    setItems([]);
+    setCommentsOpen(false);
     setFeedState("loading");
-    setFeedError("");
+    setPageError(false);
     fetchFeedPage(feedScene, session.token, "", requestID)
       .then((data) => {
         if (!live) return;
@@ -841,13 +411,13 @@ function FeedPage({ feedScene, session, onNavigate }) {
           return;
         }
         setItems([]);
-        setFeedError(error.message || `${currentFeedScene.label}加载失败`);
         setFeedState("error");
       });
     return () => {
       live = false;
+      feedRequestIDRef.current = "";
     };
-  }, [currentFeedScene.label, feedScene, session.token]);
+  }, [feedScene, session.token]);
 
   const loadMoreFeed = useCallback(() => {
     if (loadingMoreRef.current || feedState !== "ready" || !hasMore || !nextCursor || requiresAuthFeed(feedScene) && !session.token) {
@@ -857,8 +427,10 @@ function FeedPage({ feedScene, session, onNavigate }) {
     const requestID = feedRequestIDRef.current || feedRequestID || createFeedRequestID(feedScene);
     loadingMoreRef.current = true;
     setLoadingMore(true);
+    setPageError(false);
     fetchFeedPage(feedScene, session.token, nextCursor, requestID)
       .then((data) => {
+        if (requestID !== feedRequestIDRef.current) return;
         const nextItems = (data.items || []).map((item) => mapFeedItem(item, feedScene, requestID));
         setItems((state) => appendFeedItems(state, nextItems));
         mergeViewerActions(nextItems, setLiked, "liked");
@@ -867,12 +439,15 @@ function FeedPage({ feedScene, session, onNavigate }) {
         setHasMore(Boolean(data.has_more && data.next_cursor));
       })
       .catch((error) => {
+        if (requestID !== feedRequestIDRef.current) return;
+        setPageError(true);
         if (error.status === 401 && requiresAuthFeed(feedScene)) {
           session.clearAuth();
           onNavigate("/auth");
         }
       })
       .finally(() => {
+        if (requestID !== feedRequestIDRef.current) return;
         loadingMoreRef.current = false;
         setLoadingMore(false);
       });
@@ -904,7 +479,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
 
   useEffect(() => {
     return loadFeed();
-  }, [loadFeed]);
+  }, [loadFeed, revision]);
 
   useEffect(() => {
     if (!session.token) {
@@ -950,16 +525,14 @@ function FeedPage({ feedScene, session, onNavigate }) {
   }, []);
 
   useEffect(() => {
-    swipeRef.current = swipe;
-  }, [swipe]);
-
-  useEffect(() => {
     if (!swipe && index >= items.length && items.length > 0) {
       setIndex(items.length - 1);
     }
   }, [index, items.length, swipe]);
 
   const current = items[index];
+  const commentThread = current ? `${current.video_id}:${current.request_id}` : "";
+  currentCommentThread.current = commentThread;
   const visibleCurrent = swipe ? items[swipe.fromIndex] : current;
   const visibleNext = swipe ? items[swipe.toIndex] : null;
   const trackStyle = getFeedTrackStyle(swipe);
@@ -1045,113 +618,104 @@ function FeedPage({ feedScene, session, onNavigate }) {
     return false;
   }, [onNavigate, session.token]);
 
-  const setLike = useCallback(async () => {
+  const toggleInteraction = useCallback(async (kind) => {
     if (!current || swipe || !requireLogin()) return;
+    const videoID = current.video_id;
+    const requestID = current.request_id;
+    const isFollow = kind === "follow";
+    const targetID = isFollow ? current.author_id : videoID;
+    if (isFollow && targetID === session.user?.id) return;
+
+    const key = `${kind}:${targetID}`;
+    if (pendingInteractions.current.has(key)) return;
+    pendingInteractions.current.add(key);
+    setInteractions((state) => ({ ...state, [key]: { pending: true } }));
+
+    const wasActive = { follow: following, like: liked, favorite: favorited }[kind][targetID];
+    const path = isFollow ? `/api/users/me/following/${targetID}` : `/api/videos/${videoID}/${kind}`;
+    let notice;
     try {
-      const nextLiked = !Boolean(liked[current.video_id]);
-      const data = await apiRequest(`/api/videos/${current.video_id}/like`, {
-        method: nextLiked ? "PUT" : "DELETE",
+      const data = await apiRequest(path, {
+        method: wasActive ? "DELETE" : "PUT",
         token: session.token,
-        headers: {
-          "Idempotency-Key": `web-like-${current.video_id}-${Date.now()}`
-        }
+        headers: { "Idempotency-Key": `web-${kind}-${targetID}-${Date.now()}` }
       });
-      setLiked((state) => ({ ...state, [current.video_id]: Boolean(data.active) }));
-      updateCurrentItem(current.video_id, { like_count: data.like_count ?? current.like_count });
+      if (feedRequestIDRef.current !== requestID) return;
+      if (isFollow) {
+        setFollowing((state) => ({ ...state, [targetID]: Boolean(data.following) }));
+        updateSessionRelationCount(session, data.following_count);
+      } else {
+        const setActive = kind === "like" ? setLiked : setFavorited;
+        setActive((state) => ({ ...state, [videoID]: Boolean(data.active) }));
+        const countField = `${kind}_count`;
+        if (data[countField] != null) updateCurrentItem(videoID, { [countField]: data[countField] });
+      }
     } catch (error) {
+      if (feedRequestIDRef.current !== requestID) return;
       if (error.status === 401) {
         session.clearAuth();
         onNavigate("/auth");
+      } else {
+        const label = { like: "点赞", favorite: "收藏", follow: "关注" }[kind];
+        notice = { videoID, requestID, message: `${wasActive ? "取消" : ""}${label}失败，请重试。` };
       }
-    }
-  }, [current, liked, onNavigate, requireLogin, session, swipe, updateCurrentItem]);
-
-  const setFavorite = useCallback(async () => {
-    if (!current || swipe || !requireLogin()) return;
-    try {
-      const nextFavorited = !Boolean(favorited[current.video_id]);
-      const data = await apiRequest(`/api/videos/${current.video_id}/favorite`, {
-        method: nextFavorited ? "PUT" : "DELETE",
-        token: session.token,
-        headers: {
-          "Idempotency-Key": `web-favorite-${current.video_id}-${Date.now()}`
-        }
-      });
-      setFavorited((state) => ({ ...state, [current.video_id]: Boolean(data.active) }));
-      updateCurrentItem(current.video_id, { favorite_count: data.favorite_count ?? current.favorite_count });
-    } catch (error) {
-      if (error.status === 401) {
-        session.clearAuth();
-        onNavigate("/auth");
-      }
-    }
-  }, [current, favorited, onNavigate, requireLogin, session, swipe, updateCurrentItem]);
-
-  const setFollow = useCallback(async () => {
-    if (!current || swipe || !requireLogin()) return;
-    if (current.author_id === session.user?.id) return;
-
-    const authorID = current.author_id;
-    const nextFollowing = !Boolean(following[authorID]);
-    setFollowBusyID(authorID);
-    setFollowError("");
-    try {
-      const data = await apiRequest(`/api/users/me/following/${authorID}`, {
-        method: nextFollowing ? "PUT" : "DELETE",
-        token: session.token,
-        headers: {
-          "Idempotency-Key": `web-follow-${authorID}-${Date.now()}`
-        }
-      });
-      setFollowing((state) => ({ ...state, [authorID]: Boolean(data.following) }));
-      updateSessionRelationCount(session, data.following_count);
-    } catch (error) {
-      if (error.status === 401) {
-        session.clearAuth();
-        onNavigate("/auth");
-        return;
-      }
-      setFollowError(error.message || "关注操作失败");
     } finally {
-      setFollowBusyID(0);
+      pendingInteractions.current.delete(key);
+      setInteractions((state) => {
+        const next = { ...state };
+        if (notice) next[key] = notice;
+        else delete next[key];
+        return next;
+      });
     }
-  }, [current, following, onNavigate, requireLogin, session, swipe]);
+  }, [current, swipe, requireLogin, session, following, liked, favorited, onNavigate, updateCurrentItem]);
+
+  const commentVideoID = current?.video_id;
 
   const loadComments = useCallback(() => {
-    if (!current) return undefined;
-    let live = true;
+    if (!commentVideoID) return;
+    const request = ++commentRequest.current;
     setCommentsState("loading");
     setCommentsError("");
-    apiRequest(`/api/videos/${current.video_id}/comments?limit=50`)
+    apiRequest(`/api/videos/${commentVideoID}/comments?limit=50`)
       .then((data) => {
-        if (!live) return;
+        if (request !== commentRequest.current) return;
         const nextComments = data.items || [];
         setComments(nextComments);
-        if (!data.has_more && nextComments.length > Number(current.comment_count || 0)) {
-          updateCurrentItem(current.video_id, { comment_count: nextComments.length });
+        if (!data.has_more) {
+          setItems((videos) => videos.map((video) =>
+            video.video_id === commentVideoID && nextComments.length > Number(video.comment_count || 0)
+              ? { ...video, comment_count: nextComments.length }
+              : video
+          ));
         }
         setCommentsState("ready");
       })
       .catch((error) => {
-        if (!live) return;
-        setComments([]);
+        if (request !== commentRequest.current) return;
         setCommentsError(error.message || "评论加载失败");
         setCommentsState("error");
       });
-    return () => {
-      live = false;
-    };
-  }, [current]);
+  }, [commentVideoID]);
 
   useEffect(() => {
-    if (!commentsOpen) return undefined;
-    return loadComments();
-  }, [commentsOpen, loadComments]);
+    setCommentText("");
+    setComments([]);
+    setCommentsError("");
+  }, [commentThread]);
+
+  useEffect(() => {
+    if (commentsOpen) loadComments();
+    return () => { commentRequest.current++; };
+  }, [commentsOpen, commentThread, loadComments]);
 
   async function submitComment() {
-    if (!current || !requireLogin()) return;
+    if (!current || !requireLogin() || commentSubmission.current === commentThread) return;
     const content = commentText.trim();
-    if (!content) return;
+    if (!content || commentsState === "loading") return;
+    commentSubmission.current = commentThread;
+    setCommentsState("sending");
+    setCommentsError("");
     try {
       const data = await apiRequest(`/api/videos/${current.video_id}/comments`, {
         method: "POST",
@@ -1159,13 +723,12 @@ function FeedPage({ feedScene, session, onNavigate }) {
         headers: {
           "Idempotency-Key": `web-comment-${current.video_id}-${Date.now()}`
         },
-        body: {
-          content
-        }
+        body: { content }
       });
+      updateCurrentItem(current.video_id, { comment_count: data.comment_count ?? Number(current.comment_count || 0) + 1 });
+      if (currentCommentThread.current !== commentThread) return;
       setCommentText("");
       setComments((state) => [data, ...state.filter((item) => item.id !== data.id)]);
-      updateCurrentItem(current.video_id, { comment_count: data.comment_count ?? current.comment_count + 1 });
       setCommentsState("ready");
     } catch (error) {
       if (error.status === 401) {
@@ -1173,8 +736,11 @@ function FeedPage({ feedScene, session, onNavigate }) {
         onNavigate("/auth");
         return;
       }
+      if (currentCommentThread.current !== commentThread) return;
       setCommentsError(error.message || "评论发布失败");
-      setCommentsState("error");
+      setCommentsState("sendError");
+    } finally {
+      if (commentSubmission.current === commentThread) commentSubmission.current = null;
     }
   }
 
@@ -1184,6 +750,10 @@ function FeedPage({ feedScene, session, onNavigate }) {
 
   function moveTo(nextIndex) {
     if (swipe || nextIndex === index || nextIndex < 0 || nextIndex >= items.length) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setIndex(nextIndex);
+      return;
+    }
     const direction = nextIndex > index ? "next" : "prev";
     const height = getStageHeight();
     if (transitionTimer.current) {
@@ -1215,35 +785,38 @@ function FeedPage({ feedScene, session, onNavigate }) {
     }, FEED_TRANSITION_MS);
   }
 
-  function settleSwipe(commit) {
-    const active = swipeRef.current;
-    if (!active) return;
-    if (transitionTimer.current) {
-      window.clearTimeout(transitionTimer.current);
-    }
-    setSwipe({
-      ...active,
-      offset: commit ? (active.direction === "next" ? -active.height : active.height) : 0,
-      settling: commit ? "commit" : "cancel"
-    });
-    transitionTimer.current = window.setTimeout(() => {
-      if (commit) {
-        setIndex(active.toIndex);
-      }
+  function settleSwipe(drag, commit) {
+    if (transitionTimer.current) window.clearTimeout(transitionTimer.current);
+    const finish = () => {
+      if (commit) setIndex(drag.toIndex);
       setSwipe(null);
       transitionTimer.current = null;
-    }, FEED_TRANSITION_MS);
+    };
+    if (drag.reduceMotion) {
+      finish();
+      return;
+    }
+    setSwipe({
+      fromIndex: drag.fromIndex,
+      toIndex: drag.toIndex,
+      direction: drag.direction,
+      height: drag.height,
+      offset: commit ? (drag.direction === "next" ? -drag.height : drag.height) : 0,
+      settling: commit ? "commit" : "cancel"
+    });
+    transitionTimer.current = window.setTimeout(finish, FEED_TRANSITION_MS);
   }
 
   function handlePointerDown(event) {
-    if (event.button > 0 || swipe || items.length < 2 || isInteractiveTarget(event.target)) return;
+    if (!event.isPrimary || event.button !== 0 || swipe || !current || isInteractiveTarget(event.target)) return;
     dragRef.current = {
       pointerId: event.pointerId,
+      startX: event.clientX,
       startY: event.clientY,
+      startTime: event.timeStamp,
       fromIndex: index,
-      active: false,
-      direction: "",
-      height: 0
+      moved: false,
+      reduceMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -1252,42 +825,22 @@ function FeedPage({ feedScene, session, onNavigate }) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     const delta = event.clientY - drag.startY;
-    if (!drag.active) {
-      if (Math.abs(delta) < 8) return;
-      const direction = delta < 0 ? "next" : "prev";
-      const toIndex = direction === "next" ? drag.fromIndex + 1 : drag.fromIndex - 1;
-      if (toIndex < 0 || toIndex >= items.length) {
-        return;
-      }
-      const height = getStageHeight();
-      dragRef.current = {
-        ...drag,
-        active: true,
-        direction,
-        toIndex,
-        height
-      };
-      setSwipe({
-        fromIndex: drag.fromIndex,
-        toIndex,
-        direction,
-        height,
-        offset: clampSwipeOffset(direction, delta, height),
-        settling: ""
-      });
-      event.preventDefault();
-      return;
+    const horizontal = Math.abs(event.clientX - drag.startX);
+    if (Math.max(Math.abs(delta), horizontal) >= 8) drag.moved = true;
+    if (!drag.direction) {
+      if (Math.abs(delta) < 8 || Math.abs(delta) <= horizontal) return;
+      const next = drag.fromIndex + (delta < 0 ? 1 : -1);
+      if (next < 0 || next >= items.length) return;
+      drag.direction = delta < 0 ? "next" : "prev";
+      drag.toIndex = next;
+      drag.height = getStageHeight();
     }
-
-    setSwipe((state) =>
-      state
-        ? {
-            ...state,
-            offset: clampSwipeOffset(state.direction, delta, state.height),
-            settling: ""
-          }
-        : state
-    );
+    if (!drag.reduceMotion) {
+      setSwipe({
+        fromIndex: drag.fromIndex, toIndex: drag.toIndex, direction: drag.direction,
+        height: drag.height, offset: clampSwipeOffset(drag.direction, delta, drag.height), settling: ""
+      });
+    }
     event.preventDefault();
   }
 
@@ -1295,180 +848,177 @@ function FeedPage({ feedScene, session, onNavigate }) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragRef.current = null;
-    const active = swipeRef.current;
-    if (!drag.active || !active) return;
-    const threshold = Math.min(active.height * 0.24, 220);
-    settleSwipe(Math.abs(active.offset) >= threshold);
+    if (!drag.direction) {
+      const travel = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+      if (!drag.moved && travel < 8 && event.type === "pointerup" && event.timeStamp - drag.startTime < 420) {
+        feedMainRef.current?.querySelector(".video-stage:not([inert]) .player-toggle")?.click();
+      }
+      return;
+    }
+    const delta = event.clientY - drag.startY;
+    const distance = Math.abs(clampSwipeOffset(drag.direction, delta, drag.height));
+    const elapsed = Math.max(1, event.timeStamp - drag.startTime);
+    const crossedThreshold = distance >= Math.min(drag.height * .20, 160);
+    const flicked = distance >= 38 && distance / elapsed >= .46;
+    settleSwipe(drag, event.type !== "pointercancel" && (crossedThreshold || flicked));
   }
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (["ArrowDown", "j", "J"].includes(event.key)) {
-        moveTo(Math.min(items.length - 1, index + 1));
-      }
-      if (["ArrowUp", "k", "K"].includes(event.key)) {
-        moveTo(Math.max(0, index - 1));
-      }
-      if (event.key === "l" || event.key === "L") {
-        setLike();
-      }
-      if (event.key === "f" || event.key === "F") {
-        setFavorite();
-      }
-      if (event.key === "r" || event.key === "R") {
-        setFollow();
-      }
-      if (event.key === "c" || event.key === "C") {
-        setCommentsOpen(true);
-      }
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === "Escape") {
         setCommentsOpen(false);
+        return;
+      }
+      if (!items.length || swipe || document.querySelector("dialog[open], .account-menu[open]") || event.target?.closest?.("input, textarea, select, [contenteditable], dialog, .comment-panel")) return;
+      switch (event.key.toLowerCase()) {
+        case "arrowdown":
+        case "j":
+          if (index === items.length - 1) break;
+          event.preventDefault();
+          moveTo(index + 1);
+          break;
+        case "arrowup":
+        case "k":
+          if (!index) break;
+          event.preventDefault();
+          moveTo(index - 1);
+          break;
+        case " ":
+          if (!event.target?.closest?.("a, button, summary")) {
+            const playButton = feedMainRef.current?.querySelector(".player-toggle");
+            if (playButton) {
+              event.preventDefault();
+              playButton.click();
+            }
+          }
+          break;
+        case "l": toggleInteraction("like"); break;
+        case "f": toggleInteraction("favorite"); break;
+        case "r": toggleInteraction("follow"); break;
+        case "c": setCommentsOpen(true); break;
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [index, items.length, setFavorite, setFollow, setLike, swipe]);
+  }, [index, items.length, toggleInteraction, swipe]);
 
-  function goNext() {
-    moveTo(Math.min(items.length - 1, index + 1));
-  }
-
-  function goPrev() {
-    moveTo(Math.max(0, index - 1));
-  }
-
-  function handleWheel(event) {
-    if (Math.abs(event.deltaY) < 32 || wheelLocked.current || swipe || items.length < 2) return;
-    wheelLocked.current = true;
-    if (event.deltaY > 0) {
-      goNext();
-    } else {
-      goPrev();
+  useEffect(() => {
+    const stage = feedMainRef.current;
+    if (!stage || feedState !== "ready" || items.length < 2) {
+      wheelGesture.current = null;
+      return;
     }
-    window.setTimeout(() => {
-      wheelLocked.current = false;
-    }, 420);
+    function onWheel(event) {
+      if (!event.cancelable || event.ctrlKey || event.metaKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const direction = Math.sign(event.deltaY);
+      const now = performance.now();
+      const last = wheelGesture.current;
+      // Trackpads emit a tail of smaller deltas after the user lifts their fingers.
+      if (last && direction === last.direction && now - last.time < 180) {
+        last.time = now;
+        event.preventDefault();
+        return;
+      }
+      wheelGesture.current = null;
+      const next = index + direction;
+      if (swipe || next < 0 || next >= items.length) return;
+      event.preventDefault();
+      wheelGesture.current = { direction, time: now };
+      moveTo(next);
+    }
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, [feedState, index, items.length, swipe]);
+
+  const refresh = () => setRevision(value => value + 1);
+  const localCollection = feedScene === "timeline" && (feedState === "error" || (feedState === "ready" && !items.length));
+  const lineup = useMemo(() => items.map(item => ({
+    id: item.video_id,
+    title: item.title || "未命名作品",
+    cover: item.cover_url,
+    detail: item.author
+  })), [items]);
+
+  function onLineupChange(open, changingItem) {
+    const video = feedMainRef.current?.querySelector(".video-stage:not([inert]) video");
+    if (open) {
+      pausedForLineup.current = video && !video.paused ? video : null;
+      pausedForLineup.current?.pause();
+    } else {
+      if (!changingItem && video && video === pausedForLineup.current && !document.hidden) video.play().catch(() => {});
+      pausedForLineup.current = null;
+    }
   }
 
-  return (
-    <main className="feed-layout">
-      <section
-        className="feed-main"
-        ref={feedMainRef}
-        onWheel={handleWheel}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerEnd}
-        onPointerCancel={handlePointerEnd}
-      >
-        {feedState === "loading" && <FeedMessage icon="hourglass_top" title={`正在加载${currentFeedScene.label}`} />}
-        {feedState === "auth" && (
-          <FeedMessage icon="lock" title={`登录后查看${currentFeedScene.label}`} action="登录" onAction={() => onNavigate("/auth")} />
-        )}
-        {feedState === "error" && (
-          <FeedMessage icon="sync_problem" title={feedError} action="重新加载" onAction={loadFeed} />
-        )}
-        {feedState === "ready" && items.length === 0 && (
-          <FeedMessage icon="video_library" title={`${currentFeedScene.label}暂无视频`} action="刷新" onAction={loadFeed} />
-        )}
-        {visibleCurrent && (
-          <div className={`feed-stage-wrap ${swipe ? `swiping ${swipe.direction} ${swipe.settling ? "settling" : "dragging"}` : ""}`}>
+  function stage(item, active) {
+    const like = interactions[`like:${item.video_id}`];
+    const favorite = interactions[`favorite:${item.video_id}`];
+    const follow = interactions[`follow:${item.author_id}`];
+    const notice = [like, favorite, follow]
+      .filter((action) => action && action.videoID === item.video_id && action.requestID === item.request_id)
+      .map((action) => action.message).join(" ");
+    return <div key={item.video_id} className="feed-stage-layer">
+      <VideoStage item={item} active={active}
+        liked={Boolean(liked[item.video_id])} favorited={Boolean(favorited[item.video_id])}
+        following={Boolean(following[item.author_id])} followBusy={follow?.pending}
+        likeBusy={like?.pending} favoriteBusy={favorite?.pending} interactionNotice={notice}
+        ownVideo={item.author_id === session.user?.id} viewerID={session.user?.id || 0}
+        onLike={() => toggleInteraction("like")} onFavorite={() => toggleInteraction("favorite")} onFollow={() => toggleInteraction("follow")}
+        onComment={() => setCommentsOpen(true)} onOpenAuthor={author => openPublicProfile(author, onNavigate)}
+        onPlaybackQoS={reportPlaybackQoS} onViewEvent={reportViewEvent} />
+    </div>;
+  }
+
+  return <main className="feed-layout" aria-label={currentFeedScene.label}>
+    <h1 className="visually-hidden">{currentFeedScene.label}</h1>
+    {localCollection ? <>
+      <PhotoCollection />
+      <div className="stream-status" role="status">
+        <span className="status-dot" aria-hidden="true" />
+        <span>{feedState === "error" ? "暂时无法连接最新视频" : "目前还没有最新视频"}</span>
+        <button type="button" aria-label="重新加载" title="重新加载" onClick={refresh}><Icon name="refresh" /></button>
+      </div>
+    </> : <>
+      <div className="screening-area">
+        <section className={`feed-main${visibleCurrent && feedState === "ready" ? " has-video" : ""}`} ref={feedMainRef} aria-label="视频舞台"
+          onPointerDown={handlePointerDown} onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd} onPointerCancel={handlePointerEnd}>
+          {feedState === "loading" && <FeedMessage icon="hourglass_top" title="正在加载视频…" />}
+          {feedState === "auth" && <FeedMessage icon="lock" title={feedScene === "following" ? "登录后查看关注动态" : "登录后查看个性化推荐"} action="去登录" onAction={() => onNavigate("/auth")} />}
+          {feedState === "error" && <FeedMessage icon="sync_problem" title="视频暂时无法加载" action="重新加载" onAction={refresh} />}
+          {feedState === "ready" && !items.length && <FeedMessage icon="video_library" title={feedScene === "following" ? "关注的创作者还没有发布视频" : "这个频道暂时没有视频"} action="刷新" onAction={refresh} />}
+          {visibleCurrent && feedState === "ready" && <div className={`feed-stage-wrap ${swipe ? "swiping" : ""}`}
+            data-swipe={items.length > 1 || undefined}>
             <div className="feed-stage-track" style={trackStyle}>
-              {swipe?.direction === "prev" && visibleNext && (
-                <div className="feed-stage-layer">
-                  <VideoStage
-                    item={visibleNext}
-                    active={false}
-                    liked={Boolean(liked[visibleNext.video_id])}
-                    favorited={Boolean(favorited[visibleNext.video_id])}
-                    following={Boolean(following[visibleNext.author_id])}
-                    followBusy={followBusyID === visibleNext.author_id}
-                    ownVideo={visibleNext.author_id === session.user?.id}
-                    onLike={setLike}
-                    onComment={() => setCommentsOpen(true)}
-                    onFavorite={setFavorite}
-                    onFollow={setFollow}
-                    onPlaybackQoS={reportPlaybackQoS}
-                    onViewEvent={reportViewEvent}
-                    viewerID={session.user?.id || 0}
-                    onOpenAuthor={(author) => openPublicProfile(author, onNavigate)}
-                    followError={followError}
-                  />
-                </div>
-              )}
-              <div className="feed-stage-layer">
-                <VideoStage
-                  item={visibleCurrent}
-                  active={!swipe}
-                  liked={Boolean(liked[visibleCurrent.video_id])}
-                  favorited={Boolean(favorited[visibleCurrent.video_id])}
-                  following={Boolean(following[visibleCurrent.author_id])}
-                  followBusy={followBusyID === visibleCurrent.author_id}
-                  ownVideo={visibleCurrent.author_id === session.user?.id}
-                  onLike={setLike}
-                  onComment={() => setCommentsOpen(true)}
-                  onFavorite={setFavorite}
-                  onFollow={setFollow}
-                  onPlaybackQoS={reportPlaybackQoS}
-                  onViewEvent={reportViewEvent}
-                  viewerID={session.user?.id || 0}
-                  onOpenAuthor={(author) => openPublicProfile(author, onNavigate)}
-                  followError={followError}
-                />
-              </div>
-              {swipe?.direction === "next" && visibleNext && (
-                <div className="feed-stage-layer">
-                  <VideoStage
-                    item={visibleNext}
-                    active={false}
-                    liked={Boolean(liked[visibleNext.video_id])}
-                    favorited={Boolean(favorited[visibleNext.video_id])}
-                    following={Boolean(following[visibleNext.author_id])}
-                    followBusy={followBusyID === visibleNext.author_id}
-                    ownVideo={visibleNext.author_id === session.user?.id}
-                    onLike={setLike}
-                    onComment={() => setCommentsOpen(true)}
-                    onFavorite={setFavorite}
-                    onFollow={setFollow}
-                    onPlaybackQoS={reportPlaybackQoS}
-                    onViewEvent={reportViewEvent}
-                    viewerID={session.user?.id || 0}
-                    onOpenAuthor={(author) => openPublicProfile(author, onNavigate)}
-                    followError={followError}
-                  />
-                </div>
-              )}
+              {swipe?.direction === "prev" && visibleNext && stage(visibleNext, false)}
+              {stage(visibleCurrent, !swipe)}
+              {swipe?.direction === "next" && visibleNext && stage(visibleNext, false)}
             </div>
-          </div>
-        )}
-        {feedState === "ready" && loadingMore && <div className="feed-loading-pill">加载中</div>}
-        {feedState === "ready" && items.length > 0 && !hasMore && index === items.length - 1 && (
-          <div className="feed-loading-pill">已到末尾</div>
-        )}
-      </section>
-      <CommentPanel
-        open={commentsOpen}
-        value={commentText}
-        onChange={setCommentText}
-        onClose={() => setCommentsOpen(false)}
-        onSubmit={submitComment}
-        user={session.user || emptyProfile}
-        count={current?.comment_count || 0}
-        comments={comments}
-        state={commentsState}
-        error={commentsError}
-        onRetry={loadComments}
-        authenticated={Boolean(session.token && session.user)}
-        onOpenUser={(profile) => openPublicProfile(profile, onNavigate)}
-      />
-    </main>
-  );
+          </div>}
+        </section>
+        {current && feedState === "ready" && !commentsOpen && <>
+          <button className="stream-refresh" type="button" aria-label="刷新" title="刷新视频" onClick={refresh}><Icon name="refresh" /></button>
+          <ScreeningControls entries={lineup} index={index} onSelect={moveTo} disabled={Boolean(swipe)}
+            loadingMore={loadingMore} pageError={pageError} onRetry={loadMoreFeed} onOpenChange={onLineupChange} />
+          {pageError && index === items.length - 1 && <div className="page-retry" role="status">
+            更多视频加载失败 <button type="button" onClick={loadMoreFeed}>重试</button>
+          </div>}
+        </>}
+        <CommentPanel open={Boolean(current && commentsOpen)} value={commentText} onChange={setCommentText}
+          onClose={() => setCommentsOpen(false)} onSubmit={submitComment} user={session.user || emptyProfile}
+          count={current?.comment_count || 0} comments={comments} state={commentsState} error={commentsError}
+          onRetry={loadComments} authenticated={Boolean(session.token && session.user)}
+          onOpenUser={profile => openPublicProfile(profile, onNavigate)} />
+      </div>
+    </>}
+  </main>;
 }
 
 function FeedMessage({ icon, title, action, onAction }) {
   return (
-    <div className="feed-message">
-      <span className="material-symbols-outlined">{icon}</span>
+    <div className="feed-message" role="status">
+      <Icon name={icon} />
       <strong>{title}</strong>
       {action && <button onClick={onAction}>{action}</button>}
     </div>
@@ -1483,7 +1033,9 @@ function VideoStage({
   following,
   followBusy,
   ownVideo,
-  followError,
+  likeBusy,
+  favoriteBusy,
+  interactionNotice,
   onLike,
   onComment,
   onFavorite,
@@ -1615,9 +1167,8 @@ function VideoStage({
   }
 
   return (
-    <article className="video-stage">
-      <img className="stage-backdrop" src={cover} alt="" />
-      <div className="stage-vignette" />
+    <article className={`video-stage${showVideo ? "" : " is-still"}`} aria-label={item.title} inert={active ? undefined : ""}>
+      <FallbackImage fallback={image.stage} className="stage-backdrop" src={cover} alt="" draggable={false} />
       {showVideo ? (
         <video
           key={`${item.video_id}:${item.request_id || ""}`}
@@ -1637,133 +1188,252 @@ function VideoStage({
           onEnded={flushQoS}
         />
       ) : (
-        <img className="stage-media portrait-media" src={media} alt="" />
+        <FallbackImage fallback={image.stage} className="stage-media stage-image" src={media} alt="" draggable={false} />
       )}
-      <div className="stage-copy">
+      <div className="stage-vignette" />
+      {showVideo && active && <span className="stage-paused" aria-hidden="true"><Icon name="play_arrow" /></span>}
+      <div className="stage-overlay">
         <div className="creator-row">
           <button className="creator-profile-button" type="button" onClick={() => onOpenAuthor(profileFromFeedItem(item))}>
-            <img src={item.avatar_url || image.creator} alt="" />
-            <strong>@{item.author}</strong>
+            <FallbackImage fallback={image.currentUser} src={item.avatar_url} alt="" />
+            <span>{item.author}</span>
           </button>
           <button
-            className={`follow-button ${following ? "active" : ""}`}
+            className="follow-button"
             type="button"
+            aria-pressed={Boolean(following)}
             onClick={onFollow}
             disabled={followBusy || ownVideo}
           >
+            {!ownVideo && !followBusy && <Icon name={following ? "done_all" : "plus"} />}
             {ownVideo ? "本人" : followBusy ? "处理中" : following ? "已关注" : "关注"}
           </button>
         </div>
-        {followError && <p className="stage-notice">{followError}</p>}
-        <h1>{item.title}</h1>
-        <p>{item.description}</p>
-      </div>
-      <div className="action-rail">
-        <ActionButton icon="favorite" label={formatMetric(item.like_count)} active={liked} onClick={onLike} />
-        <ActionButton icon="chat_bubble" label={formatMetric(item.comment_count)} onClick={onComment} />
-        <ActionButton icon="bookmark" label={formatMetric(item.favorite_count)} active={favorited} onClick={onFavorite} />
-        <ActionButton icon="share" label="" compact />
-      </div>
-      <div className="progress-track">
-        <span style={{ width: "34%" }} />
+        <div className="stage-copy">
+          <h2>{item.title}</h2>
+          {item.description && <p className="stage-description">{item.description}</p>}
+          {interactionNotice && <p className="stage-notice" role="alert">{interactionNotice}</p>}
+        </div>
+        <div className="stage-dock">
+          {showVideo && <PlayerControls key={`${item.video_id}:${media}:${item.request_id}`} videoRef={videoRef} />}
+          <div className="action-rail" role="group" aria-label="影片互动">
+            <ActionButton icon="favorite" name="点赞" label={formatMetric(item.like_count)} active={liked} pending={likeBusy} onClick={onLike} />
+            <ActionButton icon="chat_bubble" name="评论" label={formatMetric(item.comment_count)} onClick={onComment} />
+            <ActionButton icon="bookmark" name="收藏" label={formatMetric(item.favorite_count)} active={favorited} pending={favoriteBusy} onClick={onFavorite} />
+          </div>
+        </div>
       </div>
     </article>
   );
 }
 
-function ActionButton({ icon, label, active, compact, onClick }) {
+function PlayerControls({ videoRef }) {
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(true);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [seekable, setSeekable] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [canCrop, setCanCrop] = useState(false);
+  const [showFullFrame, setShowFullFrame] = useState(false);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const syncPlayback = () => setPlaying(!video.paused && !video.ended);
+    const syncMute = () => setMuted(video.muted);
+    const syncTime = () => setPosition(video.currentTime || 0);
+    const syncDuration = () => {
+      setDuration(Number.isFinite(video.duration) ? video.duration : 0);
+      setHasFrame(video.readyState >= 2);
+      const ranges = video.seekable;
+      setSeekable(ranges.length > 0 && ranges.end(ranges.length - 1) > ranges.start(0));
+    };
+    const measureFrame = () => {
+      const { videoWidth, videoHeight, clientWidth, clientHeight } = video;
+      if (!videoWidth || !videoHeight || !clientWidth || !clientHeight) {
+        setCanCrop(false);
+        return;
+      }
+      const mediaRatio = videoWidth / videoHeight;
+      const stageRatio = clientWidth / clientHeight;
+      const retained = Math.min(mediaRatio / stageRatio, stageRatio / mediaRatio);
+      const croppedPixels = (1 - retained) * (mediaRatio > stageRatio ? videoWidth : videoHeight);
+      setCanCrop((mediaRatio >= 1) === (stageRatio >= 1) && retained >= .8 && croppedPixels >= 1);
+    };
+    const syncFailure = () => setFailed(Boolean(video.error));
+    const listeners = {
+      play: syncPlayback, pause: syncPlayback, ended: syncPlayback, volumechange: syncMute,
+      timeupdate: syncTime, durationchange: syncDuration, progress: syncDuration,
+      canplay: syncDuration, error: syncFailure, loadstart: syncFailure,
+      loadedmetadata: measureFrame, resize: measureFrame
+    };
+    syncPlayback();
+    syncMute();
+    syncTime();
+    syncDuration();
+    syncFailure();
+    measureFrame();
+    const resize = new ResizeObserver(measureFrame);
+    resize.observe(video);
+    for (const [type, listener] of Object.entries(listeners)) video.addEventListener(type, listener);
+    return () => {
+      resize.disconnect();
+      for (const [type, listener] of Object.entries(listeners)) video.removeEventListener(type, listener);
+    };
+  }, [videoRef]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) video.style.objectFit = canCrop && !showFullFrame ? "cover" : "contain";
+  }, [canCrop, showFullFrame, videoRef]);
+
+  function togglePlayback() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.error) video.load();
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  }
+
+  function formatTime(seconds) {
+    const whole = Math.max(0, Math.floor(seconds));
+    return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+  }
+
+  const playLabel = failed ? "重新播放" : playing ? "暂停" : "播放";
+  const fitLabel = showFullFrame ? "铺满画面" : "查看完整画面";
   return (
-    <button className={`rail-button ${active ? "active" : ""} ${compact ? "compact" : ""}`} onClick={onClick}>
-      <span className={`material-symbols-outlined ${active ? "filled" : ""}`}>{icon}</span>
-      {label && <strong>{label}</strong>}
+    <div className="player-controls" role="group" aria-label="播放控制" data-paused={hasFrame && !playing && !failed}>
+      <button type="button" className="player-toggle" onClick={togglePlayback} aria-label={playLabel} title={playLabel}>
+        <Icon name={failed ? "replay" : playing ? "pause" : "play_arrow"} />
+      </button>
+      {failed ? <span className="player-failure" role="status">视频暂时无法播放</span> : (
+        <>
+          <input
+            className="playback-seek"
+            type="range"
+            aria-label="播放进度"
+            aria-valuetext={`${formatTime(position)} / ${formatTime(duration)}`}
+            min="0"
+            max={duration || 1}
+            step="0.1"
+            value={Math.min(position, duration)}
+            disabled={!duration || !seekable}
+            style={{ "--elapsed": `${duration ? 100 * Math.min(1, position / duration) : 0}%` }}
+            onChange={(event) => {
+              const video = videoRef.current;
+              video.currentTime = Number(event.target.value);
+              setPosition(video.currentTime);
+            }}
+          />
+          <span className="playback-time">
+            <span>{formatTime(position)}</span><span aria-hidden="true">/</span><span>{formatTime(duration)}</span>
+          </span>
+        </>
+      )}
+      {canCrop && !failed && <button type="button" className="player-fit" aria-label={fitLabel} title={fitLabel}
+        onClick={() => setShowFullFrame(value => !value)}>
+        <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+          <path d={showFullFrame ? "M4 10V4h6M4 4l6 6m10 4v6h-6m6 0-6-6" : "m4 4 6 6m0-6v6H4m16 10-6-6m0 6v-6h6"} />
+        </svg>
+      </button>}
+      <button type="button" className="player-volume" aria-label={muted ? "取消静音" : "静音"} title={muted ? "取消静音" : "静音"}
+        onClick={() => { videoRef.current.muted = !videoRef.current.muted; }}>
+        <Icon name={muted ? "volume_off" : "volume_up"} />
+      </button>
+    </div>
+  );
+}
+
+function ActionButton({ icon, name, label, active, pending, onClick }) {
+  return (
+    <button className="rail-button" type="button" aria-label={`${name} ${label}`} title={name} aria-pressed={active} aria-busy={pending} disabled={pending} onClick={onClick}>
+      <Icon name={icon} />
+      <span>{label}</span>
     </button>
   );
 }
 
 function CommentPanel({
-  open,
-  value,
-  onChange,
-  onSubmit,
-  onClose,
-  user,
-  count,
-  comments,
-  state,
-  error,
-  onRetry,
-  authenticated,
-  onOpenUser
+  open, value, onChange, onSubmit, onClose, count, comments, state, error, onRetry, authenticated, onOpenUser
 }) {
+  const dialogRef = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const panel = dialogRef.current;
+    const mobile = window.matchMedia("(max-width: 760px)");
+    const show = () => {
+      if (panel.open) panel.close();
+      if (mobile.matches) panel.showModal();
+      else panel.show();
+    };
+    show();
+    mobile.addEventListener("change", show);
+    return () => {
+      mobile.removeEventListener("change", show);
+      panel.close();
+    };
+  }, [open]);
+
+  if (!open) return null;
+  const sending = state === "sending";
   return (
-    <aside className={`comment-panel ${open ? "open" : ""}`}>
+    <dialog className="comment-panel" ref={dialogRef} aria-labelledby="comments-title"
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (event.clientY < bounds.top || event.clientY > bounds.bottom || event.clientX < bounds.left || event.clientX > bounds.right) onClose();
+      }}>
       <header className="comment-header">
-        <h2>
-          评论 <span>{formatMetric(count)}</span>
-        </h2>
-        <div>
-          <button className="icon-button small" aria-label="筛选评论">
-            <span className="material-symbols-outlined">tune</span>
-          </button>
-          <button className="icon-button small" type="button" aria-label="关闭评论" onClick={onClose}>
-            <span className="material-symbols-outlined">close</span>
-          </button>
-        </div>
+        <h2 id="comments-title">评论 <span>{formatMetric(count)}</span></h2>
+        <button className="comment-close" type="button" aria-label="关闭评论" onClick={onClose}>
+          <Icon name="close" />
+        </button>
       </header>
       <div className="comment-list">
         {state === "loading" && <CommentMessage icon="hourglass_top" title="正在加载评论" />}
-        {state === "error" && <CommentMessage icon="sync_problem" title={error || "评论加载失败"} action="重试" onAction={onRetry} />}
+        {state === "error" && <CommentMessage icon="sync_problem" title="评论加载失败" action="重试" onAction={onRetry} />}
         {state === "ready" && comments.length === 0 && <CommentMessage icon="chat_bubble" title="暂无评论" />}
-        {comments.map((comment) => (
+        {state !== "loading" && comments.map((comment) => (
           <article className="comment-item" key={comment.id}>
-            <button className="comment-user-button" type="button" onClick={() => onOpenUser(profileFromComment(comment))}>
-              <img src={comment.user_avatar_url || image.currentUser} alt="" />
+            <button className="comment-byline" type="button" onClick={() => onOpenUser(profileFromComment(comment))}>
+              <FallbackImage fallback={image.currentUser} src={comment.user_avatar_url} alt="" />
+              <strong>{comment.user_nickname || `用户_${comment.user_id}`}</strong>
             </button>
-            <div>
-              <div className="comment-meta">
-                <button type="button" onClick={() => onOpenUser(profileFromComment(comment))}>
-                  {comment.user_nickname || `用户_${comment.user_id}`}
-                </button>
-                <span>{formatRelativeTime(comment.created_at)}</span>
-              </div>
-              <p>{comment.content}</p>
-            </div>
+            <time dateTime={comment.created_at}>{formatRelativeTime(comment.created_at)}</time>
+            <p>{comment.content}</p>
           </article>
         ))}
       </div>
-      <form
-        className="comment-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          onSubmit();
-        }}
-      >
-        <img src={user.avatar_url || image.currentUser} alt="" />
-        <input
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          placeholder={authenticated ? "添加评论..." : "登录后评论"}
-          disabled={!authenticated}
-        />
-        <button aria-label="发送评论" disabled={!authenticated || !value.trim()}>
-          <span className="material-symbols-outlined">send</span>
-        </button>
+      {state === "sendError" && <p className="comment-error" role="alert">{error}</p>}
+      <form className="comment-form" onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
+        <div className="comment-compose">
+          <input value={value} onChange={(event) => onChange(event.target.value)} aria-label="评论内容"
+            placeholder={authenticated ? "写下你的评论…" : "登录后发表评论"} disabled={!authenticated || sending} />
+          <button type="submit" aria-label={sending ? "发送中" : "发送评论"} disabled={!authenticated || !value.trim() || state === "loading" || sending}>
+            <Icon name="send" />
+          </button>
+        </div>
       </form>
-    </aside>
+    </dialog>
   );
 }
 
 function CommentMessage({ icon, title, action, onAction }) {
   return (
-    <div className="comment-empty">
-      <span className="material-symbols-outlined">{icon}</span>
+    <div className="comment-empty" role="status">
+      <Icon name={icon} />
       <strong>{title}</strong>
-      {action && <button onClick={onAction}>{action}</button>}
+      {action && <button type="button" onClick={onAction}>{action}</button>}
     </div>
   );
 }
 
-function MessagesPage({ session, onNavigate, onUnreadChange }) {
+function MessagesPage({ session, onNavigate, onUnreadChange, unreadCount = 0 }) {
   const [items, setItems] = useState([]);
   const [nextCursor, setNextCursor] = useState("");
   const [hasMore, setHasMore] = useState(false);
@@ -1827,7 +1497,7 @@ function MessagesPage({ session, onNavigate, onUnreadChange }) {
   }
 
   async function markAllRead() {
-    if (markingAll || items.every((item) => item.is_read)) return;
+    if (markingAll || busyID || !canMarkRead) return;
     setMarkingAll(true);
     setError("");
     try {
@@ -1846,7 +1516,7 @@ function MessagesPage({ session, onNavigate, onUnreadChange }) {
     }
   }
 
-  const unreadCount = items.filter((item) => !item.is_read).length;
+  const canMarkRead = unreadCount > 0 || items.some((item) => !item.is_read);
   const loadingInitial = state === "loading" && items.length === 0;
   const loadingMore = state === "loadingMore";
 
@@ -1854,17 +1524,16 @@ function MessagesPage({ session, onNavigate, onUnreadChange }) {
     <main className="messages-page">
       <section className="messages-header">
         <div>
-          <p className="eyebrow">Messages</p>
           <h1>消息中心</h1>
+          {unreadCount > 0 && <span className="messages-count">{formatMetric(unreadCount)} 条未读</span>}
         </div>
         <div className="messages-actions">
-          <span className="messages-count">{unreadCount > 0 ? `${unreadCount} 未读` : "已读完"}</span>
-          <button className="ghost-button compact" onClick={() => loadMessages("", false)} disabled={loadingInitial || loadingMore}>
-            <span className="material-symbols-outlined">refresh</span>
+          <button className="ghost-button compact" onClick={() => loadMessages("", false)} disabled={state === "loading" || loadingMore || markingAll || Boolean(busyID)}>
+            <Icon name="refresh" />
             刷新
           </button>
-          <button className="primary-button compact" onClick={markAllRead} disabled={markingAll || unreadCount === 0}>
-            <span className="material-symbols-outlined">done_all</span>
+          <button className="primary-button compact" onClick={markAllRead} disabled={markingAll || Boolean(busyID) || !canMarkRead || state === "loading" || loadingMore}>
+            <Icon name="done_all" />
             {markingAll ? "处理中" : "全部已读"}
           </button>
         </div>
@@ -1876,7 +1545,7 @@ function MessagesPage({ session, onNavigate, onUnreadChange }) {
           <PageMessage icon="sync_problem" title={error || "消息加载失败"} action="重试" onAction={() => loadMessages("", false)} />
         )}
         {state === "ready" && items.length === 0 && <PageMessage icon="notifications" title="暂无消息" />}
-        {error && items.length > 0 && <p className="form-message">{error}</p>}
+        {error && items.length > 0 && <p className="form-message" role="alert">{error}</p>}
         <div className="messages-list">
           {items.map((message) => {
             const actor = messageActor(message);
@@ -1887,32 +1556,28 @@ function MessagesPage({ session, onNavigate, onUnreadChange }) {
                 key={message.id}
                 type="button"
                 onClick={() => markMessageRead(message)}
-                disabled={busyID === message.id}
+                disabled={message.is_read || Boolean(busyID) || markingAll}
               >
                 <span className={`message-icon ${message.is_read ? "" : "active"}`}>
-                  <span className="material-symbols-outlined">{messageIcon(message.type)}</span>
+                  {actor && <UserPortrait className="message-avatar" src={actor.avatar_url} name={actor.nickname} />}
+                  <span className={actor ? "message-kind" : ""}><Icon name={messageIcon(message.type)} /></span>
                 </span>
                 <span className="message-copy">
-                  <span className="message-title-row">
-                    <strong>{message.title}</strong>
-                    <small>{formatRelativeTime(message.created_at)}</small>
-                  </span>
-                  {actor && (
-                    <span className="message-actor-row">
-                      <img src={actor.avatar_url} alt="" />
-                      <strong>{actor.nickname}</strong>
-                    </span>
-                  )}
-                  <span className="message-content-text">{body}</span>
+                  <strong>{message.title}</strong>
+                  {body && <span className="message-content-text">{body}</span>}
+                  {actor && <span className="message-author">{actor.nickname}</span>}
                 </span>
-                <span className="message-state">{message.is_read ? "已读" : busyID === message.id ? "处理中" : "未读"}</span>
+                <span className="message-aside">
+                  <time dateTime={message.created_at}>{formatRelativeTime(message.created_at)}</time>
+                  <span className="message-state">{message.is_read ? "已读" : busyID === message.id ? "处理中" : "未读"}</span>
+                </span>
               </button>
             );
           })}
         </div>
         {hasMore && (
           <button className="ghost-button messages-more" onClick={() => loadMessages(nextCursor, true)} disabled={loadingMore}>
-            <span className="material-symbols-outlined">expand_more</span>
+            <Icon name="expand_more" />
             {loadingMore ? "加载中" : "加载更多"}
           </button>
         )}
@@ -1923,12 +1588,17 @@ function MessagesPage({ session, onNavigate, onUnreadChange }) {
 
 function PageMessage({ icon, title, action, onAction }) {
   return (
-    <div className="page-message">
-      <span className="material-symbols-outlined">{icon}</span>
+    <div className="page-message" role="status">
+      <Icon name={icon} />
       <strong>{title}</strong>
       {action && <button onClick={onAction}>{action}</button>}
     </div>
   );
+}
+
+function UserPortrait({ className, src, name }) {
+  if (src && src !== image.currentUser) return <FallbackImage className={className} src={src} fallback={image.currentUser} alt="" />;
+  return <span className={`${className} user-initial`} aria-hidden="true">{Array.from((name || "").trim())[0] || <Icon name="person" />}</span>;
 }
 
 function ProfilePage({ session, onNavigate }) {
@@ -1939,12 +1609,10 @@ function ProfilePage({ session, onNavigate }) {
     bio: baseUser.bio || ""
   });
   const [avatarFile, setAvatarFile] = useState(null);
-  const [avatarPreview, setAvatarPreview] = useState("");
+  const avatarPreview = useFilePreview(avatarFile);
+  const [workCount, setWorkCount] = useState(baseUser.work_count ?? baseUser.workCount);
   const [editing, setEditing] = useState(false);
-  const [selectedWork, setSelectedWork] = useState(null);
   const [status, setStatus] = useState("");
-  const [videos, setVideos] = useState([]);
-  const [videosState, setVideosState] = useState("loading");
   const [relationTab, setRelationTab] = useState("following");
   const [relationModalOpen, setRelationModalOpen] = useState(false);
   const [relationItems, setRelationItems] = useState([]);
@@ -1954,50 +1622,9 @@ function ProfilePage({ session, onNavigate }) {
   const [relationError, setRelationError] = useState("");
   const [relationFollowing, setRelationFollowing] = useState({});
   const [relationBusyID, setRelationBusyID] = useState(0);
+  const relationRequest = useRef(0);
   const followingCount = baseUser.following_count ?? baseUser.followingCount ?? 0;
   const followerCount = baseUser.follower_count ?? baseUser.followerCount ?? 0;
-
-  useEffect(() => {
-    setForm({
-      nickname: baseUser.nickname || "",
-      avatar_url: baseUser.avatar_url || "",
-      bio: baseUser.bio || ""
-    });
-    setAvatarFile(null);
-    setAvatarPreview("");
-  }, [baseUser.avatar_url, baseUser.bio, baseUser.nickname]);
-
-  useEffect(() => {
-    if (!avatarFile) {
-      setAvatarPreview("");
-      return;
-    }
-    const objectURL = URL.createObjectURL(avatarFile);
-    setAvatarPreview(objectURL);
-    return () => URL.revokeObjectURL(objectURL);
-  }, [avatarFile]);
-
-  useEffect(() => {
-    if (!session.token) {
-      setVideosState("ready");
-      return;
-    }
-    setVideosState("loading");
-    apiRequest("/api/users/me/videos?limit=12", { token: session.token })
-      .then((data) => {
-        setVideos(data.items || []);
-        setVideosState("ready");
-      })
-      .catch((error) => {
-        if (error.status === 401) {
-          session.clearAuth();
-          onNavigate("/auth");
-          return;
-        }
-        setVideos([]);
-        setVideosState(error.message || "作品加载失败");
-      });
-  }, [onNavigate, session]);
 
   useEffect(() => {
     if (!session.token) {
@@ -2009,6 +1636,7 @@ function ProfilePage({ session, onNavigate }) {
       return undefined;
     }
 
+    if (!relationModalOpen) return;
     let live = true;
     loadFollowingMap(session.token)
       .then((map) => {
@@ -2017,7 +1645,7 @@ function ProfilePage({ session, onNavigate }) {
         }
       })
       .catch((error) => {
-        if (error.status === 401) {
+        if (live && error.status === 401) {
           session.clearAuth();
           onNavigate("/auth");
         }
@@ -2025,17 +1653,19 @@ function ProfilePage({ session, onNavigate }) {
     return () => {
       live = false;
     };
-  }, [onNavigate, session]);
+  }, [onNavigate, relationModalOpen, session]);
 
   const loadRelationPage = useCallback(
     async ({ reset = false, cursor = "" } = {}) => {
       if (!session.token) return;
+      const requestID = ++relationRequest.current;
       const requestCursor = reset ? "" : cursor;
       setRelationState(reset ? "loading" : "loadingMore");
       setRelationError("");
       try {
         const path = relationListPath(relationTab, requestCursor);
         const data = await apiRequest(path, { token: session.token });
+        if (requestID !== relationRequest.current) return;
         const items = data.items || [];
         setRelationItems((state) => (reset ? items : [...state, ...items]));
         setRelationCursor(data.next_cursor || "");
@@ -2051,6 +1681,7 @@ function ProfilePage({ session, onNavigate }) {
         }
         setRelationState("ready");
       } catch (error) {
+        if (requestID !== relationRequest.current) return;
         if (error.status === 401) {
           session.clearAuth();
           onNavigate("/auth");
@@ -2069,6 +1700,7 @@ function ProfilePage({ session, onNavigate }) {
     setRelationHasMore(false);
     if (!session.token || !relationModalOpen) return;
     loadRelationPage({ reset: true });
+    return () => { relationRequest.current += 1; };
   }, [loadRelationPage, relationModalOpen, relationTab, session.token]);
 
   function openRelationModal(tab) {
@@ -2113,8 +1745,26 @@ function ProfilePage({ session, onNavigate }) {
     }
   }
 
+  function editProfile() {
+    setForm({ nickname: baseUser.nickname || "", avatar_url: baseUser.avatar_url || "", bio: baseUser.bio || "" });
+    setAvatarFile(null);
+    setStatus("");
+    setEditing(true);
+  }
+
+  function closeEditor() {
+    if (status === "保存中") return;
+    setAvatarFile(null);
+    setEditing(false);
+  }
+
   async function handleSave(event) {
     event.preventDefault();
+    if (status === "保存中") return;
+    if (avatarFile && avatarFile.size > 20 * 1024 * 1024) {
+      setStatus("请选择小于或等于 20 MB 的头像。");
+      return;
+    }
     setStatus("保存中");
     try {
       let avatarURL = form.avatar_url;
@@ -2147,11 +1797,11 @@ function ProfilePage({ session, onNavigate }) {
     <main className="profile-page">
       <section className="profile-hero">
         <div className="profile-summary">
-          <img className="profile-avatar" src={avatarPreview || form.avatar_url || image.currentUser} alt="" />
+          <UserPortrait className="profile-avatar" src={baseUser.avatar_url} name={baseUser.nickname || baseUser.account} />
           <div>
-            <p className="eyebrow">创作者资料</p>
-            <h1>{form.nickname || baseUser.account}</h1>
-            <p>{form.bio || "作品、关注和互动资料会显示在这里。"}</p>
+            <p className="profile-kicker">个人主页</p>
+            <h1>{baseUser.nickname || baseUser.account}</h1>
+            {baseUser.bio && <p className="profile-bio">{baseUser.bio}</p>}
           </div>
           <div className="profile-stats" aria-label="资料统计">
             <button
@@ -2170,29 +1820,18 @@ function ProfilePage({ session, onNavigate }) {
               <strong>{formatMetric(followerCount)}</strong>
               粉丝
             </button>
-            <button type="button">
-              <strong>{formatMetric(videos.length)}</strong>
-              作品
-            </button>
+            <span><strong>{formatOptionalMetric(workCount)}</strong>作品</span>
           </div>
-          <button className="profile-edit-button" onClick={() => setEditing(true)} aria-label="编辑资料">
-            <span className="material-symbols-outlined">manage_accounts</span>
+          <button className="profile-edit-button" onClick={editProfile}>
+            <Icon name="manage_accounts" /> 编辑资料
           </button>
         </div>
       </section>
 
-      <section className="profile-grid">
-        <section className="profile-card works-card">
-          <header>
-            <h2>我的作品</h2>
-            <button className="ghost-button compact" onClick={() => onNavigate("/timeline")}>
-              <span className="material-symbols-outlined">home</span>
-              最新视频
-            </button>
-          </header>
-          <VideoGrid videos={videos} state={videosState} onSelect={setSelectedWork} />
-        </section>
-      </section>
+      <WorksSection path="/api/users/me/videos" token={session.token} title="我的作品" onCount={setWorkCount} onUnauthorized={() => {
+        session.clearAuth();
+        onNavigate("/auth");
+      }} onPublish={() => onNavigate("/upload")} />
       {relationModalOpen && (
         <RelationModal
           tab={relationTab}
@@ -2210,48 +1849,47 @@ function ProfilePage({ session, onNavigate }) {
           onToggleFollow={toggleRelationFollow}
         />
       )}
-      {selectedWork && <WorkViewer video={selectedWork} onClose={() => setSelectedWork(null)} />}
+      {!editing && status === "已保存" && <p className="page-feedback" role="status">资料已保存</p>}
       {editing && (
-        <div className="modal-backdrop" role="presentation">
+        <PageDialog label="编辑资料" className="edit-dialog" onClose={closeEditor}>
           <form className="profile-modal profile-form" onSubmit={handleSave}>
             <header>
-              <h2>资料编辑</h2>
-              <button className="icon-button small" type="button" onClick={() => setEditing(false)} aria-label="关闭">
-                <span className="material-symbols-outlined">close</span>
+              <h2>编辑资料</h2>
+              <button className="icon-button small" type="button" onClick={closeEditor} disabled={status === "保存中"} aria-label="关闭">
+                <Icon name="close" />
               </button>
             </header>
             <label>
               <span>昵称</span>
-              <input value={form.nickname} onChange={(event) => setForm({ ...form, nickname: event.target.value })} />
+              <input required disabled={status === "保存中"} value={form.nickname} onChange={(event) => setForm({ ...form, nickname: event.target.value })} />
             </label>
             <label>
               <span>头像</span>
               <span className="file-picker avatar-picker">
                 <span className="avatar-upload-preview">
                   {avatarPreview || form.avatar_url ? (
-                    <img src={avatarPreview || form.avatar_url} alt="" />
+                    <FallbackImage fallback={image.currentUser} src={avatarPreview || form.avatar_url} alt="" />
                   ) : (
-                    <span className="material-symbols-outlined">person</span>
+                    <Icon name="person" />
                   )}
                 </span>
                 <span className="file-picker-copy">
                   <strong>{avatarFile ? avatarFile.name : "选择头像文件"}</strong>
-                  <small>本地图片上传</small>
+                  <small>JPG、PNG 或 WebP，最大 20 MB</small>
                 </span>
-                <input type="file" accept="image/*" onChange={(event) => setAvatarFile(event.target.files?.[0] || null)} />
+                <input type="file" disabled={status === "保存中"} accept=".jpg,.jpeg,.png,.webp" onChange={(event) => setAvatarFile(event.target.files?.[0] || null)} />
               </span>
             </label>
             <label>
               <span>简介</span>
-              <textarea value={form.bio} onChange={(event) => setForm({ ...form, bio: event.target.value })} rows={4} />
+              <textarea disabled={status === "保存中"} value={form.bio} onChange={(event) => setForm({ ...form, bio: event.target.value })} rows={4} />
             </label>
-            {status && <p className={`form-message ${status === "已保存" ? "success" : ""}`}>{status}</p>}
-            <button className="primary-button">
-              <span className="material-symbols-outlined">save</span>
-              保存
+            {status && status !== "保存中" && <p className="form-message" role="alert">{status}</p>}
+            <button className="primary-button" disabled={status === "保存中"}>
+              {status === "保存中" ? "保存中…" : "保存"}
             </button>
           </form>
-        </div>
+        </PageDialog>
       )}
     </main>
   );
@@ -2260,9 +1898,7 @@ function ProfilePage({ session, onNavigate }) {
 function PublicProfilePage({ userID, onNavigate }) {
   const [profile, setProfile] = useState(() => readPublicProfile(userID));
   const [profileState, setProfileState] = useState("idle");
-  const [videos, setVideos] = useState([]);
-  const [videosState, setVideosState] = useState("loading");
-  const [selectedWork, setSelectedWork] = useState(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     setProfile(readPublicProfile(userID));
@@ -2288,101 +1924,150 @@ function PublicProfilePage({ userID, onNavigate }) {
     return () => {
       live = false;
     };
-  }, [userID]);
-
-  useEffect(() => {
-    let live = true;
-    setVideosState("loading");
-    apiRequest(`/api/users/${userID}/videos?limit=24`)
-      .then((data) => {
-        if (!live) return;
-        setVideos(data.items || []);
-        setVideosState("ready");
-      })
-      .catch((error) => {
-        if (!live) return;
-        setVideos([]);
-        setVideosState(error.message || "作品加载失败");
-      });
-    return () => {
-      live = false;
-    };
-  }, [userID]);
+  }, [attempt, userID]);
 
   const displayProfile = profile || {
     id: userID,
     nickname: `用户_${userID}`,
     avatar_url: image.currentUser,
-    bio: "这个用户的资料会显示在这里。"
+    bio: ""
   };
 
   return (
     <main className="profile-page">
       <section className="profile-hero">
         <div className="profile-summary public-profile-summary">
-          <img className="profile-avatar" src={displayProfile.avatar_url || image.currentUser} alt="" />
+          <UserPortrait className="profile-avatar" src={displayProfile.avatar_url} name={displayProfile.nickname} />
           <div>
-            <p className="eyebrow">用户主页</p>
+            <p className="profile-kicker">创作者主页</p>
             <h1>{displayProfile.nickname || `用户_${userID}`}</h1>
-            <p>{displayProfile.bio || "这个用户还没有填写简介。"}</p>
+            {displayProfile.bio && <p className="profile-bio">{displayProfile.bio}</p>}
             {profileState !== "idle" && profileState !== "loading" && profileState !== "ready" && (
-              <p className="form-message">{profileState}</p>
+              <p className="form-message" role="alert">{profileState} <button className="text-action" onClick={() => setAttempt((count) => count + 1)}>重试</button></p>
             )}
           </div>
           <div className="profile-stats public-profile-stats" aria-label="资料统计">
-            <button type="button">
+            <span>
               <strong>{formatOptionalMetric(displayProfile.following_count)}</strong>
               关注
-            </button>
-            <button type="button">
+            </span>
+            <span>
               <strong>{formatOptionalMetric(displayProfile.follower_count)}</strong>
               粉丝
-            </button>
-            <button type="button">
+            </span>
+            <span>
               <strong>{formatOptionalMetric(displayProfile.work_count)}</strong>
               作品
-            </button>
+            </span>
           </div>
           <button className="ghost-button compact public-back-button" type="button" onClick={() => onNavigate("/timeline")}>
-            <span className="material-symbols-outlined">home</span>
+            <Icon name="home" />
             最新视频
           </button>
         </div>
       </section>
 
-      <section className="profile-grid">
-        <section className="profile-card works-card">
-          <header>
-            <h2>他的作品</h2>
-          </header>
-          <VideoGrid videos={videos} state={videosState} onSelect={setSelectedWork} />
-        </section>
-      </section>
-      {selectedWork && <WorkViewer video={selectedWork} onClose={() => setSelectedWork(null)} />}
+      <WorksSection key={userID} title="公开作品" path={`/api/users/${userID}/videos`} />
     </main>
   );
 }
 
-function VideoGrid({ videos, state, onSelect }) {
+function WorksSection({ path, token, title, onPublish, onCount, onUnauthorized }) {
+  const [videos, setVideos] = useState([]);
+  const [offset, setOffset] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [selectedWork, setSelectedWork] = useState(null);
+  const unauthorized = useRef(onUnauthorized);
+  unauthorized.current = onUnauthorized;
+  const limit = 12;
+
+  useEffect(() => {
+    let live = true;
+    setLoading(true);
+    setError("");
+    apiRequest(`${path}?limit=${limit}&offset=${offset}`, { token })
+      .then((data) => {
+        if (!live) return;
+        const page = data.items || [];
+        setVideos((current) => {
+          if (!offset) return page;
+          const seen = new Set(current.map((video) => video.id));
+          return [...current, ...page.filter((video) => !seen.has(video.id))];
+        });
+        setHasMore(page.length === limit);
+        if (page.length < limit) onCount?.(offset + page.length);
+      })
+      .catch((loadError) => {
+        if (!live) return;
+        if (loadError.status === 401 && unauthorized.current) unauthorized.current();
+        else setError(loadError.message || "作品加载失败");
+      })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [path, token, offset, attempt, onCount]);
+
   return (
-    <div className="work-list">
-      {state === "loading" && <p className="card-empty">正在加载作品</p>}
-      {state !== "loading" && typeof state === "string" && state !== "ready" && <p className="card-empty">{state}</p>}
-      {state === "ready" && videos.length === 0 && <p className="card-empty">暂无作品</p>}
-      {videos.map((video) => (
-        <button className="work-item" key={video.id || video.video_id} onClick={() => onSelect(video)}>
-          <div className="work-thumb">
-            <img src={video.cover_url || image.stage} alt="" />
-            <span className="material-symbols-outlined">play_arrow</span>
-          </div>
-          <div className="work-meta">
-            <h3>{video.title}</h3>
-            <p>{formatMetric(video.like_count || 0)} 点赞 · {formatMetric(video.comment_count || 0)} 评论</p>
-            <span className="status-badge">{video.status === 0 ? "审核中" : "已发布"}</span>
-          </div>
+    <section className="works-card" aria-label={title}>
+      <header>
+        <h2>{title}</h2>
+        {onPublish && <button className="ghost-button compact" onClick={onPublish}>
+          <Icon name="publish" /> 发布作品
+        </button>}
+      </header>
+      {videos.length === 0 && loading && <PageMessage icon="hourglass_top" title="正在加载作品" />}
+      {videos.length === 0 && !loading && !error && <PageMessage icon="movie" title="暂无作品" />}
+      {videos.length > 0 && (
+        <div className="work-list">
+          {videos.map((video) => (
+            <button className="work-item" key={video.id || video.video_id} onClick={() => setSelectedWork(video)}>
+              <div className="work-thumb">
+                <FallbackImage fallback={image.stage} src={video.cover_url} alt="" loading="lazy" />
+                <Icon name="play_arrow" />
+              </div>
+              <div className="work-meta">
+                <h3>{video.title || "未命名作品"}</h3>
+                <p>{formatMetric(video.like_count)} 点赞 · {formatMetric(video.comment_count)} 评论</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+      {error && <PageMessage icon="sync_problem" title={error} action="重试" onAction={() => setAttempt((count) => count + 1)} />}
+      {hasMore && !error && (
+        <button className="ghost-button works-more" disabled={loading} onClick={() => setOffset((value) => value + limit)}>
+          {loading ? "加载中…" : "加载更多"}
         </button>
-      ))}
-    </div>
+      )}
+      {selectedWork && <WorkViewer video={selectedWork} onClose={() => setSelectedWork(null)} />}
+    </section>
+  );
+}
+
+function PageDialog({ label, className, children, onClose }) {
+  const dialogRef = useRef(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const trigger = document.activeElement;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
+    };
+  }, []);
+
+  return (
+    <dialog className={`page-dialog ${className}`} ref={dialogRef} aria-label={label}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+      }}>
+      {children}
+    </dialog>
   );
 }
 
@@ -2426,7 +2111,7 @@ function RelationList({
           const isFollowing = Boolean(following[item.user_id]);
           return (
             <article className="relation-item" key={`${tab}-${item.user_id}`}>
-              <img src={item.avatar_url || image.currentUser} alt="" />
+              <FallbackImage fallback={image.currentUser} src={item.avatar_url} alt="" />
               <div>
                 <strong>{item.nickname || `用户_${item.user_id}`}</strong>
                 <p>{item.bio || "这个用户还没有填写简介。"}</p>
@@ -2436,7 +2121,7 @@ function RelationList({
                 className={`relation-follow-button ${isFollowing ? "active" : ""}`}
                 type="button"
                 onClick={() => onToggleFollow(item.user_id)}
-                disabled={busyID === item.user_id || isSelf}
+                disabled={Boolean(busyID) || isSelf}
               >
                 {isSelf ? "本人" : busyID === item.user_id ? "处理中" : isFollowing ? "已关注" : "关注"}
               </button>
@@ -2470,24 +2155,22 @@ function RelationModal({
   onToggleFollow
 }) {
   return (
-    <div className="modal-backdrop relation-modal-backdrop" role="presentation" onClick={onClose}>
-      <section className="relation-modal" onClick={(event) => event.stopPropagation()}>
+    <PageDialog label="关注与粉丝" className="relation-modal" onClose={onClose}>
         <header>
           <div>
-            <p className="eyebrow">关系</p>
-            <h2>{tab === "following" ? "关注的人" : "粉丝"}</h2>
+            <h2>关注与粉丝</h2>
           </div>
           <div className="relation-modal-actions">
             <div className="relation-tabs">
-              <button className={tab === "following" ? "active" : ""} type="button" onClick={() => onTabChange("following")}>
+              <button className={tab === "following" ? "active" : ""} aria-pressed={tab === "following"} type="button" onClick={() => onTabChange("following")}>
                 关注
               </button>
-              <button className={tab === "followers" ? "active" : ""} type="button" onClick={() => onTabChange("followers")}>
+              <button className={tab === "followers" ? "active" : ""} aria-pressed={tab === "followers"} type="button" onClick={() => onTabChange("followers")}>
                 粉丝
               </button>
             </div>
             <button className="icon-button small" type="button" onClick={onClose} aria-label="关闭关系弹窗">
-              <span className="material-symbols-outlined">close</span>
+              <Icon name="close" />
             </button>
           </div>
         </header>
@@ -2504,187 +2187,161 @@ function RelationModal({
           onLoadMore={onLoadMore}
           onToggleFollow={onToggleFollow}
         />
-      </section>
-    </div>
+    </PageDialog>
   );
 }
 
 function WorkViewer({ video, onClose }) {
   const media = video.media_url || video.cover_url || image.stage;
   const cover = video.cover_url || image.stage;
+  const [playbackError, setPlaybackError] = useState(false);
 
   return (
-    <div className="modal-backdrop work-viewer-backdrop" role="presentation" onClick={onClose}>
-      <section className="work-viewer" onClick={(event) => event.stopPropagation()}>
+    <PageDialog label={video.title || "作品预览"} className="work-viewer" onClose={onClose}>
         <header>
           <div>
             <h2>{video.title || "作品"}</h2>
             <p>{formatMetric(video.like_count || 0)} 点赞 · {formatMetric(video.comment_count || 0)} 评论</p>
           </div>
           <button className="icon-button small" type="button" onClick={onClose} aria-label="关闭">
-            <span className="material-symbols-outlined">close</span>
+            <Icon name="close" />
           </button>
         </header>
         <div className="work-viewer-stage">
-          {isVideoSource(media) ? (
-            <video src={media} poster={cover} controls autoPlay playsInline />
+          {playbackError ? <p role="status">视频暂时无法播放</p> : isVideoSource(media) ? (
+            <video src={media} poster={cover} controls autoPlay playsInline onError={() => setPlaybackError(true)} />
           ) : (
-            <img src={cover} alt="" />
+            <FallbackImage fallback={image.stage} src={cover} alt="" />
           )}
         </div>
-      </section>
-    </div>
+    </PageDialog>
   );
 }
 
-function UploadPage({ session, onNavigate }) {
-  const [form, setForm] = useState({
-    title: "",
-    description: ""
-  });
-  const [videoFile, setVideoFile] = useState(null);
-  const [coverFile, setCoverFile] = useState(null);
-  const [coverPreview, setCoverPreview] = useState("");
-  const [status, setStatus] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
+function useFilePreview(file) {
+  const [url, setURL] = useState("");
   useEffect(() => {
-    if (!coverFile) {
-      setCoverPreview("");
+    if (!file) {
+      setURL("");
       return;
     }
-    const objectURL = URL.createObjectURL(coverFile);
-    setCoverPreview(objectURL);
+    const objectURL = URL.createObjectURL(file);
+    setURL(objectURL);
     return () => URL.revokeObjectURL(objectURL);
-  }, [coverFile]);
+  }, [file]);
+  return url;
+}
+
+function UploadPage({ session, onNavigate }) {
+  const [form, setForm] = useState({ title: "", description: "" });
+  const [videoFile, setVideoFile] = useState(null);
+  const [coverFile, setCoverFile] = useState(null);
+  const videoPreview = useFilePreview(videoFile);
+  const coverPreview = useFilePreview(coverFile);
+  const [previewError, setPreviewError] = useState(false);
+  const [status, setStatus] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const publishKey = useRef("");
+  const uploadedFiles = useRef(new WeakMap());
+
+  async function getUploadURL(file, kind) {
+    const existing = uploadedFiles.current.get(file);
+    if (existing) return existing;
+    const pending = uploadFile(file, kind, session.token)
+      .then((data) => data.url)
+      .catch((error) => {
+        uploadedFiles.current.delete(file);
+        throw error;
+      });
+    uploadedFiles.current.set(file, pending);
+    return pending;
+  }
 
   async function handleSubmit(event) {
     event.preventDefault();
+    if (submitting) return;
+    const title = form.title.trim();
+    const description = form.description.trim();
+    const bytes = new TextEncoder();
+    if (!title || bytes.encode(title).length > 128 || bytes.encode(description).length > 512) {
+      setStatus(!title ? "请输入视频标题。" : "请缩短标题或简介。标题最多 128 字节，简介最多 512 字节，常用汉字占 3 字节。");
+      return;
+    }
+    if (!videoFile || !coverFile || videoFile.size > 512 * 1024 * 1024 || coverFile.size > 20 * 1024 * 1024) {
+      setStatus("请选择 512 MB 以内的视频和 20 MB 以内的封面。");
+      return;
+    }
     setSubmitting(true);
     setStatus("");
     try {
-      if (!videoFile) {
-        throw new Error("请选择视频文件");
-      }
-      if (!coverFile) {
-        throw new Error("请选择封面文件");
-      }
-      const [videoUpload, coverUpload] = await Promise.all([
-        uploadFile(videoFile, "video", session.token),
-        uploadFile(coverFile, "cover", session.token)
-      ]);
+      const [mediaURL, coverURL] = await Promise.all([getUploadURL(videoFile, "video"), getUploadURL(coverFile, "cover")]);
+      if (!publishKey.current) publishKey.current = `web-upload-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       await apiRequest("/api/videos", {
-        method: "POST",
-        token: session.token,
-        headers: {
-          "Idempotency-Key": `web-upload-${Date.now()}`
-        },
-        body: {
-          title: form.title.trim(),
-          description: form.description.trim(),
-          media_url: videoUpload.url,
-          cover_url: coverUpload.url
-        }
+        method: "POST", token: session.token,
+        headers: { "Idempotency-Key": publishKey.current },
+        body: { title, description, media_url: mediaURL, cover_url: coverURL }
       });
-      setStatus("发布成功");
       onNavigate("/profile");
     } catch (error) {
-      setStatus(error.message || "发布失败");
+      setStatus(error.message || "发布失败，请再试一次。");
     } finally {
       setSubmitting(false);
     }
   }
 
-  if (!session.token) {
-    return (
-      <main className="upload-page">
-        <section className="upload-card">
-          <div className="upload-empty">
-            <span className="material-symbols-outlined">lock</span>
-            <h1>登录后发布视频</h1>
-            <button className="primary-button" onClick={() => onNavigate("/auth")}>
-              <span className="material-symbols-outlined">login</span>
-              登录
-            </button>
-          </div>
-        </section>
-      </main>
-    );
-  }
-
   return (
     <main className="upload-page">
-      <section className="upload-card">
-        <header>
-          <div>
-            <p className="eyebrow">发布</p>
-            <h1>发布视频</h1>
-          </div>
-          <button className="ghost-button compact" onClick={() => onNavigate("/timeline")}>
-            <span className="material-symbols-outlined">home</span>
-            最新视频
-          </button>
-        </header>
-
+      <header className="secondary-heading"><h1>发布视频</h1></header>
+      {!session.token ? (
+        <PageMessage icon="lock" title="登录后即可发布作品" action="去登录" onAction={() => onNavigate("/auth")} />
+      ) : (
         <div className="upload-grid">
-          <form className="upload-form" onSubmit={handleSubmit}>
-            <label>
-              <span>标题</span>
-              <input
-                value={form.title}
-                onChange={(event) => setForm({ ...form, title: event.target.value })}
-                placeholder="输入视频标题"
-              />
-            </label>
-            <label>
-              <span>简介</span>
-              <textarea
-                value={form.description}
-                onChange={(event) => setForm({ ...form, description: event.target.value })}
-                placeholder="输入视频简介"
-                rows={4}
-              />
-            </label>
-            <label>
-              <span>视频</span>
-              <span className="file-picker">
-                <span className="material-symbols-outlined">movie</span>
-                <span className="file-picker-copy">
-                  <strong>{videoFile ? videoFile.name : "选择视频文件"}</strong>
-                  <small>本地视频上传</small>
-                </span>
-                <input type="file" accept="video/*" onChange={(event) => setVideoFile(event.target.files?.[0] || null)} />
-              </span>
-            </label>
-            <label>
-              <span>封面</span>
-              <span className="file-picker">
-                <span className="material-symbols-outlined">image</span>
-                <span className="file-picker-copy">
-                  <strong>{coverFile ? coverFile.name : "选择封面文件"}</strong>
-                  <small>本地图片上传</small>
-                </span>
-                <input type="file" accept="image/*" onChange={(event) => setCoverFile(event.target.files?.[0] || null)} />
-              </span>
-            </label>
-            {status && <p className={`form-message ${status === "发布成功" ? "success" : ""}`}>{status}</p>}
-            <button className="primary-button" disabled={submitting}>
-              <span className="material-symbols-outlined">publish</span>
-              {submitting ? "发布中" : "发布"}
-            </button>
+          <form className="upload-form" onSubmit={handleSubmit} onChange={() => { publishKey.current = ""; setStatus(""); }}>
+            <fieldset disabled={submitting}>
+              <div className="upload-assets">
+                <label className="file-picker">
+                  <Icon name="movie" />
+                  <span className="file-picker-copy"><strong>{videoFile?.name || "选择视频文件"}</strong><small>MP4、MOV 或 WebM · 最大 512 MB · 最长 10 分钟</small></span>
+                  <Icon className="picker-action" name={videoFile ? "refresh" : "plus"} />
+                  <input type="file" aria-label="视频文件" required accept=".mp4,.mov,.webm" onChange={(event) => {
+                    setVideoFile(event.target.files?.[0] || null);
+                    setPreviewError(false);
+                  }} />
+                </label>
+                <label className="file-picker">
+                  <Icon name="image" />
+                  <span className="file-picker-copy"><strong>{coverFile?.name || "选择封面图片"}</strong><small>JPG、PNG 或 WebP · 最大 20 MB</small></span>
+                  <Icon className="picker-action" name={coverFile ? "refresh" : "plus"} />
+                  <input type="file" aria-label="封面图片" required accept=".jpg,.jpeg,.png,.webp" onChange={(event) => setCoverFile(event.target.files?.[0] || null)} />
+                </label>
+              </div>
+              <label className="field-label">
+                <span>标题</span>
+                <input required value={form.title} placeholder="为作品起个名字" onChange={(event) => setForm({ ...form, title: event.target.value })} />
+              </label>
+              <label className="field-label">
+                <span>简介 <small>选填</small></span>
+                <textarea rows={3} value={form.description} placeholder="介绍一下这部作品" onChange={(event) => setForm({ ...form, description: event.target.value })} />
+              </label>
+              {status && <p className="form-message" role="alert">{status}</p>}
+              <button className="page-primary" type="submit">{submitting ? "发布中…" : "发布作品"}</button>
+            </fieldset>
           </form>
-
-          <aside className="upload-preview">
+          <section className="upload-preview" aria-label="作品预览">
+            <h2>作品预览</h2>
             <div className="preview-frame">
-              {coverPreview ? <img src={coverPreview} alt="" /> : <span className="material-symbols-outlined">movie</span>}
+              {videoPreview && !previewError ? (
+                <video src={videoPreview} poster={coverPreview || undefined} controls playsInline preload="metadata" onError={() => setPreviewError(true)} />
+              ) : coverPreview ? <img src={coverPreview} alt="所选封面" /> : (
+                <div className="preview-empty"><Icon name="movie" /><span>等待选择文件</span></div>
+              )}
             </div>
-            <div>
-              <h2>{form.title || "视频预览"}</h2>
-              <p>{form.description || (videoFile ? videoFile.name : "选择本地视频和封面后会提交到后端视频接口。")}</p>
-            </div>
-          </aside>
+            {previewError && <p className="preview-note" role="status">浏览器无法预览此视频。</p>}
+            {form.title && <h3>{form.title}</h3>}
+            {form.description && <p>{form.description}</p>}
+          </section>
         </div>
-      </section>
+      )}
     </main>
   );
 }
@@ -2704,9 +2361,9 @@ function feedSceneFromRoute(route) {
   return scene?.key || FEED_SCENES[0].key;
 }
 
-function navigate(path, setRoute) {
+function navigate(path, setRoute, replace = false) {
   const nextPath = normalizeRoute(path);
-  window.history.pushState({}, "", nextPath);
+  if (window.location.pathname !== nextPath) window.history[replace ? "replaceState" : "pushState"]({}, "", nextPath);
   setRoute(nextPath);
 }
 
@@ -3273,7 +2930,7 @@ function mapFeedItem(item, feedScene = "timeline", requestID = "") {
     liked: Boolean(item.liked),
     favorited: Boolean(item.favorited),
     author: item.author_nickname || `创作者_${item.author_id}`,
-    avatar_url: item.author_avatar_url || image.creator,
+    avatar_url: item.author_avatar_url || image.currentUser,
     description: item.description || "",
     feed_scene: feedScene,
     request_id: requestID
