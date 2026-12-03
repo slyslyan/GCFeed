@@ -87,7 +87,7 @@ def wait_for_services(mysql_image, endpoints):
     }]
 
 
-def configure(resources, sha, prefix, pull_secret):
+def configure(resources, sha):
     for name in RESOURCES["PersistentVolumeClaim"]:
         resources["PersistentVolumeClaim", name]["spec"]["storageClassName"] = "local-path"
 
@@ -112,9 +112,8 @@ def configure(resources, sha, prefix, pull_secret):
         container["resources"] = budget(*BUDGET[name])
         if name in {"api", "worker", "web"}:
             component = "web" if name == "web" else "api"
-            container["image"] = f"{prefix}-{component}:{sha}"
-            if pull_secret:
-                pod["imagePullSecrets"] = [{"name": pull_secret}]
+            container["image"] = f"gcfeed.local/gcfeed-{component}:{sha}"
+            container["imagePullPolicy"] = "Never"
         if name == "mysql":
             # The API and worker each have an upper bound of 50 database connections.
             container["args"] = [
@@ -192,21 +191,13 @@ def main():
                         default=Path(__file__).resolve().parents[2] / "apps/deploy.yaml",
                         help="source manifest (default: repository apps/deploy.yaml)")
     parser.add_argument("--sha", required=True, help="40-character lowercase Git commit SHA")
-    parser.add_argument("--image-prefix", default="ghcr.io/slyslyan/gcfeed-k3s")
-    parser.add_argument("--pull-secret", help="existing imagePullSecret in namespace gcfeed")
     args = parser.parse_args()
     if not re.fullmatch("[0-9a-f]{40}", args.sha):
         parser.error("--sha must be a full lowercase Git commit SHA")
-    if not re.fullmatch(r"ghcr\.io/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+", args.image_prefix):
-        parser.error("--image-prefix must be a lowercase GHCR repository path, e.g. ghcr.io/slyslyan/gcfeed-k3s")
-    if args.pull_secret and (len(args.pull_secret) > 253 or not all(
-        re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", label) for label in args.pull_secret.split(".")
-    )):
-        parser.error("--pull-secret must be a valid Kubernetes Secret name")
     try:
         with args.manifest.open(encoding="utf-8") as stream:
             resources = read_source(stream)
-        rendered = configure(resources, args.sha, args.image_prefix, args.pull_secret)
+        rendered = configure(resources, args.sha)
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
         parser.exit(2, f"Cannot render GCFeed manifest: {exc}\n")
     yaml.safe_dump_all(rendered, sys.stdout, sort_keys=False, explicit_start=True)

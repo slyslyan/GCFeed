@@ -1,43 +1,45 @@
-# GitHub 自动部署到 K3s
+# 自动部署到单节点 K3s
 
-提交进入 `main` 后，GitHub Actions 运行 Go 测试、前端测试和生产构建。首次发布时先向 `gcfeed-k3s-api` 和 `gcfeed-k3s-web` 推送空的探测镜像，验证两个包都拒绝匿名读取后，才以完整 Git SHA 发布项目镜像。API 和 worker 共用后端镜像。两份镜像都成功且提交仍是当前 `main` 时，工作流更新 `gcfeed-k3s-web:production`。服务器每轮检查结束约三分钟后再检查新版本。GitHub 无需保存主机 SSH 私钥。
+GitHub Actions 在 `main` 上测试前端和 Go API，构建两个 `linux/amd64` 镜像，再通过 SSH 加密连接直传给 K3s。应用镜像带有完整 Git 提交号，存放在目标节点的 containerd 中；API 和 worker 共用后端镜像。流程不需要镜像仓库账号。
 
-## 第一次上线
+## 首次配置
 
-1. 在仓库 **Actions → Test and publish GCFeed** 确认首次发布成功。保持两个 GHCR 包为 **Private**。用有权读取这两个包的 GitHub 账户创建仅勾选 `read:packages` 的经典 PAT，并设置到期时间。[GHCR 认证文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
-2. 登录 x86_64 的 K3s 服务器，确认节点 `Ready`，可用存储类为 `local-path`。在 Ubuntu 上安装 `python3-yaml`。下载已发布提交的本仓库源码，进入源码目录，在服务器上执行：
+1. 准备 x86_64 Linux 服务器、就绪的 K3s 节点、`local-path` 存储类和可从部署运行器访问的 SSH 端口。Ubuntu 需有 `python3-yaml`。首次启动时节点需要能拉取 MySQL、Redis 和 RabbitMQ 基础镜像。
+2. 生成一对专用于 GCFeed 的 Ed25519 密钥。在仓库设置中创建仅允许 `main` 分支的 GitHub Environment `production`。在这个环境中填写：
+
+   | 类型 | 名称 | 内容 |
+   | --- | --- | --- |
+   | Secret | `GCFEED_DEPLOY_KEY` | 专用部署私钥 |
+   | Secret | `GCFEED_KNOWN_HOSTS` | 已通过云控制台指纹核对的 SSH known_hosts 行 |
+   | Variable | `GCFEED_DEPLOY_HOST` | SSH 主机名或公网地址 |
+   | Variable | `GCFEED_DEPLOY_PORT` | 默认 22 |
+   | Variable | `GCFEED_DEPLOY_USER` | 默认 root，对应下面的受限 SSH 公钥 |
+
+3. 将该提交的源码放到云主机，在仓库根目录运行：
 
    ```bash
-   sudo bash deploy/k3s/install.sh
+   sudo bash deploy/k3s/install.sh 'ssh-ed25519 替换为专用公钥 gcfeed-actions-deploy'
    ```
 
-   首次运行会提示输入 GitHub 用户名和只读 PAT。凭据仅保存为 Kubernetes Secret `gcfeed/ghcr-pull`，主机检查版本和 K3s 拉取镜像均使用这一份凭据。数据库、队列、缓存及应用的凭据由脚本在服务器生成。持久卷保存在当前节点，配置适用于一套新的 `gcfeed` 实例。若命名空间中已有其他来源的工作负载或密钥，请先核对归属。
-3. 安装器等待六个 Deployment 就绪，并经 Web Service 验证 Feed 返回有效 JSON 后启用定时器。查看状态：
+   安装器会创建 `gcfeed` 命名空间和随机生成的应用凭据，并将受限接收程序安装到 `/opt/gcfeed-deploy`。专用 SSH 密钥仅接受 `deploy <完整提交号>` 和镜像数据流。安装器可以重复运行。此配置适用于新安装的 GCFeed；若已有来源不同的同名资源，先检查其配置。
 
-   ```bash
-   sudo k3s kubectl -n gcfeed get pods,pvc
-   sudo systemctl list-timers gcfeed-update.timer
-   sudo journalctl -u gcfeed-update.service -n 30 --no-pager
-   ```
+4. 在 GitHub 的 **Actions** 页面选择部署工作流，在 `main` 上运行一次。后续推送到 `main` 会自动触发。首次接收完成后启动六个 Deployment，后续更新依次切换 API、worker 和 Web。发布通过 Web Service 访问 Feed，检查返回的 `scene` 和 `items`。部署中断会在下一次更新时尝试恢复，单副本更新期间可能短暂中断。
 
-## 访问与发布
+## 验收和访问
 
-Web 默认使用 ClusterIP。在自己电脑上运行下面的命令，再用浏览器打开 `http://localhost:18080`：
+```bash
+sudo k3s kubectl -n gcfeed get pods,pvc
+sudo k3s kubectl -n gcfeed get deployments api worker web \
+  -o 'custom-columns=SERVICE:.metadata.name,IMAGE:.spec.template.spec.containers[0].image'
+```
+
+没有域名时，在自己电脑上通过 SSH 隧道打开 `http://localhost:18080`：
 
 ```bash
 ssh -t -L 18080:127.0.0.1:18080 ubuntu@服务器地址 \
   'sudo k3s kubectl -n gcfeed port-forward --address 127.0.0.1 service/web 18080:80'
 ```
 
-要启用公网 HTTPS，将域名指向服务器，在 `gcfeed` 命名空间创建名为 `gcfeed-tls` 的 TLS Secret，将 [Ingress 示例](ingress.example.yaml) 中的域名改为自己的域名后应用。应用配置启用了 Secure 刷新 Cookie。首次上线后可上传样片并拖动进度条验证媒体读取。
+对外提供 HTTPS 时，将域名解析到主机，在 `gcfeed` 内创建 `gcfeed-tls` TLS Secret，替换 [Ingress 示例](ingress.example.yaml) 中的域名后应用。Secure 刷新 Cookie 依赖 HTTPS。新实例可以上传一段样片检查播放和拖动进度；未提供推荐模型时，推荐首屏回退到最新流。
 
-日常应用发布由定时器逐个更新 API、worker、Web。Feed 验收失败会尝试恢复上一次的镜像。单副本更新可能短暂中断，应用镜像回退不会撤销数据库变更。K3s 清单、更新器或 systemd 配置改动需要用新源码重新执行安装脚本。镜像拉取令牌轮换使用 `sudo python3 deploy/k3s/registry-auth.py --rotate`。
-
-如需保持特定版本，停止定时器，等待正在执行的更新结束，再执行：
-
-```bash
-sudo systemctl stop gcfeed-update.timer
-sudo /usr/local/sbin/gcfeed-update <完整提交SHA>
-```
-
-要恢复跟随 `main`，执行 `sudo systemctl enable --now gcfeed-update.timer`。初装仅启动基础服务；推荐模型需要另行提供，缺少快照时推荐首屏回退到最新流。
+手动回退到仍保存在节点的镜像时，在服务器执行 `sudo python3 /opt/gcfeed-deploy/update.py 完整旧提交号`。应用回滚不撤销数据库结构变更。更新安装器、接收程序或集群清单时，应使用新版本重新运行安装器并核对清单；日常代码发布自动更新应用镜像。

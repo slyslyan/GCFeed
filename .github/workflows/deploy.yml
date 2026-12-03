@@ -1,4 +1,4 @@
-name: Test and publish GCFeed
+name: Test and deploy GCFeed
 
 on:
   push:
@@ -45,154 +45,81 @@ jobs:
       - run: go test ./...
         working-directory: apps/api
 
-  publish:
+  deploy:
     needs: [web, api]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    environment: production
     concurrency:
       group: gcfeed-production-images
       queue: max
-    permissions:
-      contents: read
-      packages: write
     env:
-      IMAGE_PREFIX: ghcr.io/slyslyan/gcfeed-k3s
+      IMAGE_PREFIX: gcfeed.local/gcfeed
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Prepare an independent anonymous registry check
+
+      - name: Build local API and Web images
         shell: bash
         run: |
-          cat > "$RUNNER_TEMP/check-ghcr.sh" <<'SH'
           set -euo pipefail
-          repo="$1" tag="$2"
-          body=$(mktemp)
-          trap 'rm -f "$body"' EXIT
-          request() {
-            curl -q --noproxy '*' --proto '=https' --max-time 25 --silent --show-error \
-              -H 'Cache-Control: no-cache' -o "$body" -w '%{http_code}' "$@"
-          }
-          denied() {
-            [[ "$1" == 401 || "$1" == 403 ]] && jq -e '
-              .errors | type == "array" and length > 0 and
-              all(.[]; .code == "DENIED" or .code == "UNAUTHORIZED")' "$body" >/dev/null
-          }
-          status=$(request --get --data-urlencode service=ghcr.io \
-            --data-urlencode "scope=repository:$repo:pull" https://ghcr.io/token)
-          headers=()
-          if [[ "$status" == 200 ]]; then
-            token=$(jq -er '(.token // .access_token) | select(type == "string" and length > 0)' "$body")
-            headers=(-H "Authorization: Bearer $token")
-          elif ! denied "$status"; then
-            echo "::error::Unexpected anonymous token response for $repo (HTTP $status)"
-            exit 1
-          fi
-          if [[ "$tag" == --before-create ]]; then
-            path=tags/list
-          else
-            path="manifests/$tag"
-            headers+=(-H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json')
-          fi
-          status=$(request "${headers[@]}" "https://ghcr.io/v2/$repo/$path")
-          if denied "$status" || [[ "$tag" == --before-create && "$status" == 404 ]]; then
-            printf 'Anonymous check %s %s: HTTP %s\n' "$repo" "$tag" "$status"
-          else
-            echo "::error::Private access check failed for $repo $tag (HTTP $status)"
-            exit 1
-          fi
-          SH
-
-      - name: Reject existing public packages
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for component in web api; do
-            repo="${IMAGE_PREFIX#ghcr.io/}-$component"
-            package="${repo##*/}"
-            metadata="$RUNNER_TEMP/$package.json"
-            status=$(curl -sS -o "$metadata" -w '%{http_code}' \
-              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-              "$GITHUB_API_URL/users/slyslyan/packages/container/$package")
-            case "$status" in
-              200) jq -e '.visibility == "private"' "$metadata" >/dev/null || {
-                   echo "::error::$package is not private"; exit 1; } ;;
-              404) ;; # Personal account endpoint also hides non-public packages.
-              *) echo "::error::Cannot verify $package visibility (HTTP $status)"; exit 1 ;;
-            esac
-            env -i PATH="$PATH" bash "$RUNNER_TEMP/check-ghcr.sh" "$repo" --before-create
-          done
-      - name: Log in to GitHub Container Registry
-        env:
-          REGISTRY_TOKEN: ${{ github.token }}
-        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-
-      - name: Publish empty markers and verify both are private
-        shell: bash
-        run: |
-          for component in web api; do
-            image="$IMAGE_PREFIX-$component"
-            if ! docker buildx imagetools inspect "$image:privacy-check" >/dev/null 2>&1; then
-              # A Dockerfile on stdin has no filesystem build context.
-              printf 'FROM scratch\nLABEL org.opencontainers.image.title="GCFeed privacy check"\n' |
-                docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-                  --push --tag "$image:privacy-check" -
-            fi
-            docker buildx imagetools inspect "$image:privacy-check"
-            env -i PATH="$PATH" bash "$RUNNER_TEMP/check-ghcr.sh" "${image#ghcr.io/}" privacy-check
-          done
-
-      - name: Publish both commit images
-        shell: bash
-        run: |
-          publish_image() {
-            local component="$1" registry_arg="$2"
-            image="$IMAGE_PREFIX-$component:$GITHUB_SHA"
-            if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
-              echo "Reusing $image"
-              return
-            fi
-            docker buildx build --platform linux/amd64 --push \
-              --build-arg "$registry_arg" \
-              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+          build_image() {
+            local component="$1" build_arg="$2" platform_revision
+            local image="$IMAGE_PREFIX-$component:$GITHUB_SHA"
+            docker buildx build --platform linux/amd64 --load --provenance=false \
+              --build-arg "$build_arg" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --tag "$image" "apps/$component"
+            platform_revision=$(docker image inspect --format \
+              '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+            [[ "$platform_revision" == "linux/amd64 $GITHUB_SHA" ]]
           }
-          publish_image web NPM_CONFIG_REPLACE_REGISTRY_HOST=registry.npmmirror.com
-          publish_image api GOPROXY=https://proxy.golang.org,direct
+          build_image api GOPROXY=https://proxy.golang.org,direct
+          build_image web NPM_CONFIG_REPLACE_REGISTRY_HOST=registry.npmmirror.com
 
-      - name: Mark the current main commit for production
-        id: promote
+      - name: Stream both images to the production receiver
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          DEPLOY_HOST: ${{ vars.GCFEED_DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ vars.GCFEED_DEPLOY_PORT || '22' }}
+          DEPLOY_USER: ${{ vars.GCFEED_DEPLOY_USER || 'root' }}
+          DEPLOY_KEY: ${{ secrets.GCFEED_DEPLOY_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.GCFEED_KNOWN_HOSTS }}
         run: |
-          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "Skipping production promotion. main now points to $head_sha."
-            exit 0
+          set -euo pipefail
+          if [[ ! "$DEPLOY_HOST" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$ ||
+                ! "$DEPLOY_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ||
+                ! "$DEPLOY_PORT" =~ ^[0-9]{1,5}$ ]] ||
+             ((10#$DEPLOY_PORT < 1 || 10#$DEPLOY_PORT > 65535)); then
+            echo '::error::Configure a valid GCFEED_DEPLOY_HOST, GCFEED_DEPLOY_PORT and GCFEED_DEPLOY_USER in production.'
+            exit 1
           fi
-          docker buildx imagetools create --prefer-index=false \
-            --tag "$IMAGE_PREFIX-web:production" "$IMAGE_PREFIX-web:$GITHUB_SHA"
-          echo 'published=true' >> "$GITHUB_OUTPUT"
+          if [[ -z "$DEPLOY_KEY" || -z "$DEPLOY_KNOWN_HOSTS" ]]; then
+            echo '::error::Configure GCFEED_DEPLOY_KEY and GCFEED_KNOWN_HOSTS in production.'
+            exit 1
+          fi
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          umask 077
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/gcfeed-ssh.XXXXXX")
+          trap 'rm -f "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          unset DEPLOY_KEY DEPLOY_KNOWN_HOSTS
 
-      - name: Verify release digests and private access
-        env:
-          PROMOTED: ${{ steps.promote.outputs.published }}
-        shell: bash
-        run: |
-          verify() {
-            local image="$1" tag="$2"
-            verified_digest=$(docker buildx imagetools inspect "$image:$tag" | awk '$1 == "Digest:" {print $2}')
-            [[ "$verified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            env -i PATH="$PATH" bash "$RUNNER_TEMP/check-ghcr.sh" "${image#ghcr.io/}" "$tag"
-            printf '%s:%s @ %s\n' "$image" "$tag" "$verified_digest" >> "$GITHUB_STEP_SUMMARY"
-          }
-          verify "$IMAGE_PREFIX-web" "$GITHUB_SHA"
-          web_digest="$verified_digest"
-          verify "$IMAGE_PREFIX-api" "$GITHUB_SHA"
-          if [[ "$PROMOTED" == true ]]; then
-            verify "$IMAGE_PREFIX-web" production
-            [[ "$verified_digest" == "$web_digest" ]]
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          unset GH_TOKEN
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Commit $GITHUB_SHA is no longer the current main head. No images were transferred."
+            exit 1
           fi
+          docker image save "$IMAGE_PREFIX-api:$GITHUB_SHA" "$IMAGE_PREFIX-web:$GITHUB_SHA" |
+            gzip -1 |
+            ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+              -o ProxyCommand=none -o ProxyJump=none -o ClearAllForwardings=yes \
+              -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no \
+              -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15 \
+              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+              -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" -- "$DEPLOY_HOST" "deploy $GITHUB_SHA"
+          printf 'Production receiver successfully deployed `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
