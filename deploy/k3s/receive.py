@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -22,6 +23,9 @@ MIB = 1024 ** 2
 MAX_COMPRESSED = 512 * MIB
 MAX_EXPANDED = 1536 * MIB
 MAX_JSON = MIB
+INPUT_IDLE_TIMEOUT = 3 * 60
+UPLOAD_TIMEOUT = 3 * 60 * 60
+IMPORT_TIMEOUT = 15 * 60
 BLOB = r"blobs/sha256/[0-9a-f]{64}"
 CONFIG = re.compile(rf"{BLOB}|[0-9a-f]{{64}}\.json")
 LAYER = re.compile(rf"{BLOB}|[0-9a-f]{{64}}/layer\.tar")
@@ -33,6 +37,21 @@ ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "
 
 class InvalidRelease(ValueError):
     pass
+
+
+class UploadInput(io.RawIOBase):
+    def __init__(self, raw):
+        self.raw = raw
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        # A buffered read may wait for many packets. Time each raw SSH read
+        # separately so even a short packet counts as forward progress.
+        if not select.select([self.raw], [], [], INPUT_IDLE_TIMEOUT)[0]:
+            raise InvalidRelease("镜像传输连续三分钟未收到数据")
+        return self.raw.readinto(buffer)
 
 
 class LimitedReader:
@@ -171,7 +190,10 @@ def deploy(stream, revision):
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="gcfeed-receive-") as directory:
         with gzip.GzipFile(fileobj=LimitedReader(stream, MAX_COMPRESSED)) as raw:
             files = receive_files(LimitedReader(raw, MAX_EXPANDED), Path(directory))
+        signal.alarm(IMPORT_TIMEOUT)
+        print("镜像已接收，正在校验。", flush=True)
         manifest = verified_manifest(files, revision)
+        print("镜像校验通过，正在导入 K3s。", flush=True)
         with subprocess.Popen(CTR, stdin=subprocess.PIPE, env=ENV) as proc:
             try:
                 with proc.stdin:
@@ -182,6 +204,7 @@ def deploy(stream, revision):
                 proc.kill()
                 raise
     signal.alarm(0)
+    print("镜像已导入，正在检查 GCFeed 部署。", flush=True)
     subprocess.run([APPLY, revision], stdin=subprocess.DEVNULL, env=ENV, check=True)
 
 
@@ -204,8 +227,9 @@ def main():
                 sys.exit("已有发布正在进行，请稍后重试")
             for sig in (signal.SIGALRM, signal.SIGHUP, signal.SIGTERM):
                 signal.signal(sig, deadline)
-            signal.alarm(15 * 60)
-            deploy(sys.stdin.buffer, match.group(1))
+            signal.alarm(UPLOAD_TIMEOUT)
+            with io.BufferedReader(UploadInput(sys.stdin.buffer.raw)) as stream:
+                deploy(stream, match.group(1))
     except InvalidRelease as exc:
         sys.exit(str(exc))
     except (OSError, EOFError, ValueError, TypeError, KeyError, RecursionError, zlib.error,

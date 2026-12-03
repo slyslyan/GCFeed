@@ -103,23 +103,46 @@ jobs:
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           umask 077
           ssh_dir=$(mktemp -d "$RUNNER_TEMP/gcfeed-ssh.XXXXXX")
-          trap 'rm -f "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir "$ssh_dir"' EXIT
+          archive="$ssh_dir/images.tar.gz"
+          trap 'rm -f "$ssh_dir/key" "$ssh_dir/known_hosts" "$archive"; rmdir "$ssh_dir"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$ssh_dir/key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           unset DEPLOY_KEY DEPLOY_KNOWN_HOSTS
 
+          docker image save "$IMAGE_PREFIX-api:$GITHUB_SHA" "$IMAGE_PREFIX-web:$GITHUB_SHA" |
+            gzip -6 > "$archive"
+          gzip -t "$archive"
+          archive_bytes=$(wc -c < "$archive")
+          printf 'Prepared image archive: %s bytes.\n' "$archive_bytes"
           head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
           unset GH_TOKEN
           if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
             echo "::error::Commit $GITHUB_SHA is no longer the current main head. No images were transferred."
             exit 1
           fi
-          docker image save "$IMAGE_PREFIX-api:$GITHUB_SHA" "$IMAGE_PREFIX-web:$GITHUB_SHA" |
-            gzip -1 |
-            ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+          python3 - "$archive" "$archive_bytes" ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
               -o ProxyCommand=none -o ProxyJump=none -o ClearAllForwardings=yes \
               -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no \
               -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15 \
               -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-              -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" -- "$DEPLOY_HOST" "deploy $GITHUB_SHA"
+              -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" -- "$DEPLOY_HOST" "deploy $GITHUB_SHA" <<'PY'
+          import subprocess
+          import sys
+
+          with open(sys.argv[1], "rb", buffering=0) as archive:
+              total = int(sys.argv[2])
+              with subprocess.Popen(sys.argv[3:], stdin=archive) as receiver:
+                  while True:
+                      try:
+                          status = receiver.wait(timeout=60)
+                          break
+                      except subprocess.TimeoutExpired:
+                          print(f"SSH input: {archive.tell()}/{total} bytes; waiting for receiver.", flush=True)
+              sent = archive.tell()
+              print(f"SSH input: {sent}/{total} bytes; receiver exit {status}.", flush=True)
+              if status:
+                  sys.exit(status)
+              if sent != total:
+                  sys.exit("SSH exited before reading the complete archive.")
+          PY
           printf 'Production receiver successfully deployed `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
