@@ -5,6 +5,7 @@ FROM node:22-alpine AS builder
 WORKDIR /src
 
 COPY package*.json ./
+ARG NPM_CONFIG_REPLACE_REGISTRY_HOST=npmjs
 RUN npm ci
 
 COPY . .

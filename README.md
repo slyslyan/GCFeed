@@ -26,6 +26,10 @@ GCFeed 是一个面向短视频场景的 Feed 系统工程。项目用 Go API �
 
 ## 快速启动
 
+### GitHub 自动部署到腾讯云 K3s
+
+合并到 `main` 后，GitHub Actions 测试项目并发布两个私有 GHCR 镜像。单节点 K3s 的首次安装、只读拉取凭据、验收和回滚见 [K3s 部署指南](deploy/k3s/README.md)。
+
 ### Docker Compose
 
 前置依赖：
