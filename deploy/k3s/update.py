@@ -19,8 +19,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-PUBLISHER = "slyslyan"
-WEB_REPO = PUBLISHER + "/gcfeed-web"
+IMAGE_PREFIX = "slyslyan/gcfeed-k3s"
+WEB_REPO = IMAGE_PREFIX + "-web"
 WORKLOADS = ("api", "worker", "web")
 KUBECTL = ("/usr/local/bin/k3s", "kubectl", "--kubeconfig=/etc/rancher/k3s/k3s.yaml", "--namespace=gcfeed")
 LOCK = Path("/run/lock/gcfeed-update.lock")
@@ -141,7 +141,7 @@ def verify_release(username, token, revision=None):
         revision = image_revision(WEB_REPO, "production", credentials)
     if not isinstance(revision, str) or not SHA.fullmatch(revision):
         raise UpdateError("提交号必须是 40 位小写十六进制值")
-    for repo in (PUBLISHER + "/gcfeed-api", WEB_REPO):
+    for repo in (IMAGE_PREFIX + "-api", WEB_REPO):
         if image_revision(repo, revision, credentials) != revision:
             raise UpdateError(f"{repo}:{revision} 的镜像提交号标签不匹配")
     return revision
@@ -223,7 +223,7 @@ def update(revision):
         print("检测到未完成的更新，先恢复原镜像。", flush=True)
         restore()
     revision = revision or production_revision()
-    desired = {name: f"ghcr.io/{PUBLISHER}/gcfeed-{'web' if name == 'web' else 'api'}:{revision}"
+    desired = {name: f"ghcr.io/{IMAGE_PREFIX}-{'web' if name == 'web' else 'api'}:{revision}"
                for name in WORKLOADS}
     current = current_images()
     if current == desired:

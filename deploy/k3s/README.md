@@ -1,6 +1,6 @@
 # GitHub 自动部署到 K3s
 
-提交进入 `main` 后，GitHub Actions 运行 Go 测试、前端测试和生产构建，把 `gcfeed-api`、`gcfeed-web` 以完整 Git SHA 发布到 GHCR；API 和 worker 共用后端镜像。两个包都成功且提交仍是当前 `main` 时，工作流才更新 `gcfeed-web:production`。服务器每轮检查结束约三分钟后再检查新版本。GitHub 无需保存主机 SSH 私钥。
+提交进入 `main` 后，GitHub Actions 运行 Go 测试、前端测试和生产构建。首次发布时先向 `gcfeed-k3s-api` 和 `gcfeed-k3s-web` 推送空的探测镜像，验证两个包都拒绝匿名读取后，才以完整 Git SHA 发布项目镜像。API 和 worker 共用后端镜像。两份镜像都成功且提交仍是当前 `main` 时，工作流更新 `gcfeed-k3s-web:production`。服务器每轮检查结束约三分钟后再检查新版本。GitHub 无需保存主机 SSH 私钥。
 
 ## 第一次上线
 
