@@ -1,5 +1,4 @@
 name: TCR transfer pilot
-
 on:
   push:
     branches: [codex/tcr-pilot]
@@ -11,126 +10,94 @@ jobs:
     if: github.ref == 'refs/heads/codex/tcr-pilot'
     runs-on: ubuntu-24.04
     environment: tcr-pilot
-    timeout-minutes: 18
+    timeout-minutes: 12
     env:
       IMAGE: ${{ vars.TCR_PILOT_IMAGE }}
+      COLD: sha256:4ba74a57d9ef84c07fffb19c755d4ec275bd8738db4cef36a270e6c9c5e5f283
     steps:
-      - name: Prepare synthetic images without checking out any source
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          [[ "$IMAGE" =~ ^ccr\.ccs\.tencentyun\.com/[a-z0-9]+([._-][a-z0-9]+)*/gcfeed-pilot$ ]] || {
-            echo 'Set TCR_PILOT_IMAGE to the dedicated personal-edition gcfeed-pilot repository.' >&2
-            exit 1
-          }
-          work=$(mktemp -d "$RUNNER_TEMP/gcfeed-tcr-pilot.XXXXXX")
-          mkdir -p "$work/context/base" "$work/auth" "$work/anonymous" "$work/bin"
-          ln -s "$(command -v docker)" "$work/bin/docker"
-          printf 'PILOT_DIR=%s\n' "$work" >> "$GITHUB_ENV"
-          seed="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          printf 'PILOT_TAG=%s\n' "$seed" >> "$GITHUB_ENV"
-          python3 - "$work/context" "$seed" <<'PY'
-          import hashlib, sys
-          from pathlib import Path
-          root, seed = Path(sys.argv[1]), sys.argv[2]
-          for name, size in [('base/random.bin', 4), ('cold.bin', 1), ('warm.bin', 1)]:
-              data = hashlib.shake_256(f'{seed}/{name}'.encode()).digest(size * 1024 * 1024)
-              (root / name).write_bytes(data)
-          PY
-          printf '%s\n' 'int main(void) { return 0; }' |
-            cc -Os -static -s -Wl,--build-id=none -x c -o "$work/context/base/probe" -
-          chmod 0555 "$work/context/base/probe"
-          cat > "$work/context/Dockerfile" <<'DOCKER'
-          FROM scratch
-          COPY base/ /
-          ARG VARIANT
-          COPY ${VARIANT}.bin /payload.bin
-          ENTRYPOINT ["/probe"]
-          DOCKER
-          for variant in cold warm; do
-            timeout 150 docker buildx build --network=none --platform linux/amd64 --provenance=false \
-              --load --build-arg "VARIANT=$variant" --tag "$IMAGE:$seed-$variant" "$work/context"
-          done
-
-      - name: Authenticate to the pilot repository
+      - name: Build and push only one new synthetic layer
         shell: bash
         env:
           TCR_PUSH_USER: ${{ secrets.TCR_PUSH_USER }}
           TCR_PUSH_PASSWORD: ${{ secrets.TCR_PUSH_PASSWORD }}
         run: |
           set -euo pipefail
-          : "${TCR_PUSH_USER:?missing pilot user}" "${TCR_PUSH_PASSWORD:?missing pilot password}"
-          # Isolate Docker from persistent auth stores and credential helpers.
-          printf '%s' "$TCR_PUSH_PASSWORD" |
-            timeout 60 env -i PATH="$PILOT_DIR/bin" DOCKER_CONFIG="$PILOT_DIR/auth" \
-              "$PILOT_DIR/bin/docker" login ccr.ccs.tencentyun.com -u "$TCR_PUSH_USER" --password-stdin
-
-      - name: Time uploads and verify both digests
-        id: transfer
-        shell: bash
-        run: |
-          set -euo pipefail
           umask 077
-          for variant in cold warm; do
-            ref="$IMAGE:$PILOT_TAG-$variant"
-            started=$(date +%s%3N)
-            timeout 480 docker --config "$PILOT_DIR/auth" push "$ref" | tee "$PILOT_DIR/$variant.push"
-            elapsed=$(( $(date +%s%3N) - started ))
-            printf '%s\n' "$elapsed" > "$PILOT_DIR/$variant.ms"
-            digest=$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}).*$/\1/p' "$PILOT_DIR/$variant.push")
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            printf '%s\n' "$digest" > "$PILOT_DIR/$variant.digest"
-            timeout 60 docker --config "$PILOT_DIR/auth" manifest inspect "$IMAGE@$digest" > "$PILOT_DIR/$variant.json"
+          [[ "$IMAGE" == "ccr.ccs.tencentyun.com/slyslyan-gcfeed-pilot/gcfeed-pilot" ]]
+          work=$(mktemp -d "$RUNNER_TEMP/tcr-warm.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          export DOCKER_CONFIG="$work/docker"
+          mkdir -p "$DOCKER_CONFIG" "$work/context"
+          printf '%s' "$TCR_PUSH_PASSWORD" |
+            docker login ccr.ccs.tencentyun.com -u "$TCR_PUSH_USER" --password-stdin
+          unset TCR_PUSH_USER TCR_PUSH_PASSWORD
 
-            # A registry challenge alone proves nothing. Docker completes the
-            # anonymous Bearer-token exchange before reporting manifest access.
-            if timeout 60 env -i PATH="$PILOT_DIR/bin" DOCKER_CONFIG="$PILOT_DIR/anonymous" \
-                "$PILOT_DIR/bin/docker" manifest inspect "$IMAGE@$digest" \
-                > /dev/null 2>"$PILOT_DIR/anon.err"; then
-              echo "::error::The synthetic $variant image was readable anonymously."
-              exit 1
-            else
-              status=$?
-            fi
-            denial='(^|[[:space:]:])(unauthorized:[[:space:]]*(authentication required|unauthorized|access|authorization failed)|denied:[[:space:]]*(requested access|access denied|access forbidden|denied)|401[[:space:]]+Unauthorized|403[[:space:]]+Forbidden)([[:space:][:punct:]]|$)'
-            if [[ "$status" != 1 ]] || ! grep -Eiq "$denial" "$PILOT_DIR/anon.err"; then
-              echo "::error::Anonymous result for $variant was inconclusive; expected an explicit registry authentication or authorization denial."
-              exit 1
-            fi
-          done
-
-          python3 - <<'PY'
-          import json, os, re
+          python3 - "$work/context/change.bin" "$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" <<'PY'
+          from hashlib import shake_256
           from pathlib import Path
-          work = Path(os.environ["PILOT_DIR"])
-          image, tag = os.environ["IMAGE"], os.environ["PILOT_TAG"]
-          report = {"image": image, "commit": os.environ["GITHUB_SHA"], "platform": "linux/amd64"}
-          layers = {}
-          for variant in ("cold", "warm"):
-              manifest = json.loads((work / f"{variant}.json").read_text())
-              items = manifest["layers"]
-              if len(items) != 2 or not all(re.fullmatch(r"sha256:[0-9a-f]{64}", i["digest"]) for i in items):
-                  raise SystemExit("Expected two image layers")
-              layers[variant] = [i["digest"] for i in items]
-              digest = (work / f"{variant}.digest").read_text().strip()
-              report[variant] = {"digest": digest, "reference": f"{image}@{digest}",
-                                 "tag": f"{tag}-{variant}", "push_ms": int((work / f"{variant}.ms").read_text()),
-                                 "compressed_layer_bytes": [i["size"] for i in items], "anonymous": "denied"}
-          if layers["cold"][0] != layers["warm"][0] or layers["cold"][1] == layers["warm"][1]:
-              raise SystemExit("Remote manifest layers do not match the cold/warm design")
-          result = json.dumps(report, separators=(",", ":"))
-          print("TCR_PILOT_RESULT=" + result)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print("result=" + result, file=out)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-              print("## TCR pilot\n\n```json\n" + json.dumps(report, indent=2) + "\n```", file=out)
+          import sys
+          Path(sys.argv[1]).write_bytes(shake_256(sys.argv[2].encode()).digest(1024 * 1024))
           PY
+          cat > "$work/context/Dockerfile" <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          COPY --link change.bin /change.bin
+          DOCKER
 
-      - name: Remove temporary runner credentials and generated files
-        if: always()
-        shell: bash
-        run: |
-          if [[ -n "${PILOT_DIR:-}" && "$PILOT_DIR" == "$RUNNER_TEMP"/gcfeed-tcr-pilot.* ]]; then
-            rm -rf -- "$PILOT_DIR"
-          fi
+          # The docker-container driver can reuse the inherited image layers remotely.
+          docker buildx create --driver docker-container --use >/dev/null
+          started=$(date +%s%3N)
+          timeout 480 docker buildx build --platform linux/amd64 --network=none --provenance=false --sbom=false \
+            --build-arg "BASE=$IMAGE@$COLD" --tag "$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID-warm" \
+            --metadata-file "$work/warm.json" --push "$work/context"
+          elapsed=$(( $(date +%s%3N) - started ))
+          warm=$(jq -er '."containerimage.digest"' "$work/warm.json")
+          [[ "$warm" =~ ^sha256:[0-9a-f]{64}$ && "$warm" != "$COLD" ]]
+          docker manifest inspect "$IMAGE@$COLD" > "$work/cold-manifest.json"
+          docker manifest inspect "$IMAGE@$warm" > "$work/warm-manifest.json"
+
+          python3 - "$IMAGE" "$COLD" "$warm" "$elapsed" "$work" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import Request, ProxyHandler, build_opener
+
+          image, cold, warm, elapsed, directory = sys.argv[1:]
+          root = Path(directory)
+          cold_layers = json.loads((root / "cold-manifest.json").read_text())["layers"]
+          warm_layers = json.loads((root / "warm-manifest.json").read_text())["layers"]
+          fields = lambda xs: [(layer["digest"], layer["size"]) for layer in xs]
+          if len(cold_layers) != 2 or len(warm_layers) != 3 or fields(cold_layers) != fields(warm_layers[:2]):
+              raise SystemExit("Warm image did not reuse both cold layers")
+
+          host, repo = image.split("/", 1)
+          url = "https://" + host + "/service/token?" + urlencode({"service":"token-service", "scope":"repository:"+repo+":pull"})
+          opener = build_opener(ProxyHandler({}))
+          token = None
+          try:
+              with opener.open(url, timeout=15) as response:
+                  token_response = json.load(response)
+                  token = token_response.get("token") or token_response.get("access_token")
+              if not token:
+                  raise SystemExit("Anonymous token response was inconclusive")
+          except HTTPError as exc:
+              if exc.code not in (401, 403):
+                  raise SystemExit(f"Anonymous token request returned unexpected {exc.code}")
+          if token:
+              for digest in (cold, warm):
+                  request = Request(f"https://{host}/v2/{repo}/manifests/{digest}",
+                                    headers={"Authorization":"Bearer "+token,
+                                             "Accept":"application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"})
+                  try:
+                      with opener.open(request, timeout=15):
+                          raise SystemExit("An exact digest was accessible anonymously")
+                  except HTTPError as exc:
+                      if exc.code not in (401, 403):
+                          raise SystemExit(f"Anonymous manifest request returned unexpected {exc.code}")
+          result = {"cold_ref":f"{image}@{cold}", "warm_ref":f"{image}@{warm}", "warm_build_and_push_ms":int(elapsed),
+                    "cold_size_bytes":sum(layer["size"] for layer in cold_layers),
+                    "warm_new_bytes":warm_layers[-1]["size"], "anonymous":"denied"}
+          print("TCR_PILOT_RESULT="+json.dumps(result,separators=(",",":")))
+          PY
