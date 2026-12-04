@@ -16,8 +16,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 REGISTRY = "ccr.ccs.tencentyun.com"
 IMAGE_PREFIX = REGISTRY + "/slyslyan-gcfeed/gcfeed"
 PULL_SECRET = "gcfeed-tcr-pull"
+SHANGHAI_COS = "ccr-avatar-sh-1258344699.cos-internal.ap-shanghai.tencentcos.cn"
 KUBECTL = ("/usr/local/bin/k3s", "kubectl", "--kubeconfig=/etc/rancher/k3s/k3s.yaml", "--namespace=gcfeed")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+BLOB_PATH = re.compile(r"/v2/slyslyan-gcfeed/gcfeed-(?:api|web)/blobs/sha256:[0-9a-f]{64}")
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 CONFIGS = ("application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json")
 LAYERS = ("application/vnd.oci.image.layer.v1.tar", "application/vnd.oci.image.layer.v1.tar+gzip",
@@ -34,8 +36,14 @@ class RegistryError(ValueError):
 
 class SecureRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlsplit(newurl).scheme != "https":
-            raise RegistryError("TCR 返回了不安全的重定向")
+        target = urlsplit(newurl)
+        if target.scheme != "https":
+            source = urlsplit(req.full_url)
+            if (not newurl.startswith("http://") or target.netloc != SHANGHAI_COS or target.fragment
+                    or source.scheme != "https" or source.netloc != REGISTRY or not BLOB_PATH.fullmatch(source.path)):
+                raise RegistryError("TCR 返回了不安全的重定向")
+            # Shanghai TCR sometimes signs an HTTP COS URL. Keep the signature and request it over TLS.
+            newurl = "https" + newurl[4:]
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
