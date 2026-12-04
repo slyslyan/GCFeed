@@ -112,25 +112,55 @@ jobs:
           printf '%s' "$TCR_PUSH_PASSWORD" | docker login "$registry" -u "$TCR_PUSH_USER" --password-stdin
           unset TCR_PUSH_USER TCR_PUSH_PASSWORD
           docker buildx create --driver docker-container --use >/dev/null
+          docker buildx inspect --bootstrap >/dev/null
           publish() {
             local component="$1" build_arg="$2" image="$registry/$namespace/gcfeed-$1" digest
-            docker buildx build --platform linux/amd64 --push --provenance=false --sbom=false \
+            local result="$DOCKER_CONFIG/$1" started elapsed new_bytes
+            if ! docker buildx imagetools inspect "$image:buildcache" --raw |
+                jq -ec '.layers | map(.digest) | select(length > 0 and all(.[]; type == "string"))' > "$result.prior"; then
+              printf 'null\n' > "$result.prior"
+            fi
+            started=$SECONDS
+            docker buildx build --progress=plain --platform linux/amd64 --push --provenance=false --sbom=false \
               --build-arg "$build_arg" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --cache-from "type=registry,ref=$image:buildcache" --cache-to type=inline \
-              --metadata-file "$DOCKER_CONFIG/$component.metadata" \
-              --tag "$image:$GITHUB_SHA" --tag "$image:buildcache" "apps/$component"
-            digest=$(jq -er '."containerimage.digest"' "$DOCKER_CONFIG/$component.metadata")
+              --metadata-file "$result.metadata" \
+              --tag "$image:$GITHUB_SHA" --tag "$image:buildcache" "apps/$component" 2>&1 | sed -u "s/^/[$component] /"
+            elapsed=$((SECONDS - started))
+            digest=$(jq -er '."containerimage.digest"' "$result.metadata")
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' |
               jq -e --arg sha "$GITHUB_SHA" '.os == "linux" and .architecture == "amd64" and .config.Labels["org.opencontainers.image.revision"] == $sha' >/dev/null
-            docker buildx imagetools inspect "$image@$digest" --raw > "$DOCKER_CONFIG/$component.manifest"
-            printf '%s_digest=%s\n' "$component" "$digest" >> "$GITHUB_OUTPUT"
+            docker buildx imagetools inspect "$image@$digest" --raw > "$result.manifest"
+            new_bytes=$(jq -r --slurpfile prior "$result.prior" '
+              if $prior[0] == null then "unknown" else
+                [.layers | unique_by(.digest)[] | select(.digest as $d | $prior[0] | index($d) == null) | .size] | add // 0
+              end' "$result.manifest")
+            printf '| %s | %s | %s |\n' "$component" "$elapsed" "$new_bytes" > "$result.row"
+            printf '%s_digest=%s\n' "$component" "$digest" > "$result.output"
           }
-          publish api GOPROXY=https://proxy.golang.org,direct
-          publish web NPM_CONFIG_REPLACE_REGISTRY_HOST=registry.npmmirror.com
+          wait_for_publish() {
+            if wait "$2"; then
+              echo "$1 published and verified."
+            else
+              echo "::error::$1 publication failed (exit $?)."
+              failed=1
+            fi
+          }
+          publish api GOPROXY=https://proxy.golang.org,direct & api_pid=$!
+          publish web NPM_CONFIG_REPLACE_REGISTRY_HOST=registry.npmmirror.com & web_pid=$!
+          failed=0
+          wait_for_publish api "$api_pid"
+          wait_for_publish web "$web_pid"
           check_private
+          (( failed == 0 )) || exit 1
           bytes=$(jq -es '[.[].layers[]] | unique_by(.digest) | map(.size) | add' "$DOCKER_CONFIG/"*.manifest)
-          printf 'Private TCR manifests reference %s bytes of unique compressed image layers.\n' "$bytes" >> "$GITHUB_STEP_SUMMARY"
+          {
+            printf '| Image | Build + push (seconds) | New compressed layer bytes vs previous buildcache |\n|---|---:|---:|\n'
+            cat "$DOCKER_CONFIG/api.row" "$DOCKER_CONFIG/web.row"
+            printf '\nPrivate TCR manifests reference %s bytes of unique compressed image layers.\n' "$bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$DOCKER_CONFIG/api.output" "$DOCKER_CONFIG/web.output" >> "$GITHUB_OUTPUT"
 
       - name: Deploy images with the production receiver
         shell: bash
