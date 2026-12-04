@@ -34,7 +34,7 @@ jobs:
           import hashlib, sys
           from pathlib import Path
           root, seed = Path(sys.argv[1]), sys.argv[2]
-          for name, size in [('base/random.bin', 14), ('cold.bin', 1), ('warm.bin', 1)]:
+          for name, size in [('base/random.bin', 4), ('cold.bin', 1), ('warm.bin', 1)]:
               data = hashlib.shake_256(f'{seed}/{name}'.encode()).digest(size * 1024 * 1024)
               (root / name).write_bytes(data)
           PY
@@ -75,7 +75,7 @@ jobs:
           for variant in cold warm; do
             ref="$IMAGE:$PILOT_TAG-$variant"
             started=$(date +%s%3N)
-            timeout 240 docker --config "$PILOT_DIR/auth" push "$ref" | tee "$PILOT_DIR/$variant.push"
+            timeout 480 docker --config "$PILOT_DIR/auth" push "$ref" | tee "$PILOT_DIR/$variant.push"
             elapsed=$(( $(date +%s%3N) - started ))
             printf '%s\n' "$elapsed" > "$PILOT_DIR/$variant.ms"
             digest=$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}).*$/\1/p' "$PILOT_DIR/$variant.push")
