@@ -213,9 +213,11 @@ def deadline(signum, frame):
 
 
 def main():
-    match = re.fullmatch(r"deploy ([0-9a-f]{40})", os.environ.get("SSH_ORIGINAL_COMMAND", ""))
-    if not match or len(sys.argv) != 1:
-        sys.exit("仅接受 deploy <40 位小写提交 SHA>")
+    command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    archive = re.fullmatch(r"deploy ([0-9a-f]{40})", command)
+    registry = re.fullmatch(r"deploy-tcr ([0-9a-f]{40}) (sha256:[0-9a-f]{64}) (sha256:[0-9a-f]{64})", command)
+    if not (archive or registry) or len(sys.argv) != 1:
+        sys.exit("仅接受 deploy <40 位小写提交 SHA> 或 deploy-tcr <提交 SHA> <API 摘要> <Web 摘要>")
     if os.geteuid() != 0:
         sys.exit("接收器需由专用的 root SSH forced command 启动")
     os.umask(0o077)
@@ -225,11 +227,14 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 sys.exit("已有发布正在进行，请稍后重试")
+            if registry:
+                subprocess.run([APPLY, *registry.groups()], stdin=subprocess.DEVNULL, env=ENV, check=True)
+                return
             for sig in (signal.SIGALRM, signal.SIGHUP, signal.SIGTERM):
                 signal.signal(sig, deadline)
             signal.alarm(UPLOAD_TIMEOUT)
             with io.BufferedReader(UploadInput(sys.stdin.buffer.raw)) as stream:
-                deploy(stream, match.group(1))
+                deploy(stream, archive.group(1))
     except InvalidRelease as exc:
         sys.exit(str(exc))
     except (OSError, EOFError, ValueError, TypeError, KeyError, RecursionError, zlib.error,

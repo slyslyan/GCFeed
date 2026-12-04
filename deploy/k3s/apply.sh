@@ -2,12 +2,19 @@
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"
-if [[ $# != 1 || ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
+if [[ ( $# != 1 && $# != 3 ) || ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
   echo '必须指定完整 Git SHA。' >&2
   exit 2
 fi
 sha=$1
 state_dir=/var/lib/gcfeed-update
+if [[ $# == 3 ]]; then
+  if [[ ! -f "$state_dir/initialized" ]]; then
+    echo '请完成 K3s 基础环境和 GCFeed 首次部署后启用 TCR。' >&2
+    exit 1
+  fi
+  exec python3 ./update.py "$sha" --tcr "$2" "$3"
+fi
 if [[ -f "$state_dir/initialized" ]]; then
   exec python3 ./update.py "$sha"
 fi

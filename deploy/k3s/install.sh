@@ -26,7 +26,7 @@ sh ./init-config.sh
 target=/opt/gcfeed-deploy
 install -d -m 0700 "$target" /var/lib/gcfeed-update /root/.ssh
 install -m 0700 receive.py apply.sh "$target/"
-install -m 0600 update.py prepare.py ../../apps/deploy.yaml "$target/"
+install -m 0600 registry.py update.py prepare.py ../../apps/deploy.yaml "$target/"
 touch /root/.ssh/authorized_keys
 chmod 0600 /root/.ssh/authorized_keys
 entry="restrict,command=\"$target/receive.py\" $1"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Roll the single-node GCFeed deployment to a preloaded Git SHA."""
+"""Roll the single-node GCFeed deployment to local images or verified TCR digests."""
 
 import argparse
 import fcntl
@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+from registry import IMAGE_PREFIX, PULL_SECRET, verify_and_preload
+
 
 K3S = "/usr/local/bin/k3s"
 WORKLOADS = ("api", "worker", "web")
@@ -18,24 +20,34 @@ KUBECTL = (K3S, "kubectl", "--kubeconfig=/etc/rancher/k3s/k3s.yaml", "--namespac
 LOCK = Path("/run/lock/gcfeed-rollout.lock")
 PENDING = Path("/var/lib/gcfeed-update/pending.json")
 SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class UpdateError(Exception):
     pass
 
 
-def release_images(revision):
+def release_images(revision, tcr=None):
     if not SHA.fullmatch(revision):
         raise UpdateError("提交号必须是 40 位小写十六进制值")
+    if tcr is not None:
+        if len(tcr) != 2 or not all(isinstance(d, str) and DIGEST.fullmatch(d) for d in tcr):
+            raise UpdateError("TCR 镜像摘要必须是 sha256: 后跟 64 位小写十六进制值")
+        api, web = tcr
+        return {"api": f"{IMAGE_PREFIX}-api@{api}", "worker": f"{IMAGE_PREFIX}-api@{api}",
+                "web": f"{IMAGE_PREFIX}-web@{web}"}
     return {name: f"gcfeed.local/gcfeed-{'web' if name == 'web' else 'api'}:{revision}"
             for name in WORKLOADS}
 
 
 def require_cached_images(images):
+    local = {image for image in images if image.startswith("gcfeed.local/")}
+    if not local:
+        return
     result = subprocess.run([K3S, "crictl", "images", "-o", "json"], check=True,
                             stdout=subprocess.PIPE, text=True, timeout=40)
     tags = {tag for image in json.loads(result.stdout)["images"] for tag in (image.get("repoTags") or [])}
-    missing = sorted(set(images) - tags)
+    missing = sorted(local - tags)
     if missing:
         raise UpdateError("节点缺少预载镜像：" + ", ".join(missing))
 
@@ -50,23 +62,37 @@ def kubectl(*args, output=False, timeout=40):
     return result.stdout
 
 
-def current_images():
+def release_state(images):
+    state = {}
+    for name, image in images.items():
+        tcr = image.startswith(f"{IMAGE_PREFIX}-")
+        state[name] = {"image": image, "imagePullPolicy": "IfNotPresent" if tcr else "Never",
+                       "tcrPullSecret": tcr}
+    return state
+
+
+def current_state():
     deployments = json.loads(kubectl("get", "deployment", *WORKLOADS, "-o", "json", output=True))
-    images = {}
+    state = {}
     for item in deployments["items"]:
         name = item["metadata"]["name"]
-        for container in item["spec"]["template"]["spec"]["containers"]:
+        pod = item["spec"]["template"]["spec"]
+        for container in pod["containers"]:
             if name in WORKLOADS and container["name"] == name:
-                images[name] = container["image"]
-    validate_images(images)
-    return images
+                state[name] = {"image": container["image"], "imagePullPolicy": container["imagePullPolicy"],
+                               "tcrPullSecret": any(secret["name"] == PULL_SECRET
+                                                    for secret in pod.get("imagePullSecrets", []))}
+    validate_state(state)
+    return state
 
 
-def validate_images(images):
-    if not isinstance(images, dict) or set(images) != set(WORKLOADS) or not all(
-        isinstance(value, str) and value for value in images.values()
+def validate_state(state):
+    if not isinstance(state, dict) or set(state) != set(WORKLOADS) or not all(
+        isinstance(value, dict) and isinstance(value.get("image"), str) and value["image"]
+        and value.get("imagePullPolicy") in ("IfNotPresent", "Never", "Always")
+        and isinstance(value.get("tcrPullSecret"), bool) for value in state.values()
     ):
-        raise UpdateError("需要 api、worker 和 web 三个 Deployment 及各自的同名容器")
+        raise UpdateError("api、worker 和 web 的部署镜像或拉取配置不完整")
 
 
 def wait_for_rollout(name):
@@ -90,7 +116,14 @@ def verify_feed():
 
 def set_and_wait(name, running, target):
     if running != target:
-        kubectl("set", "image", "deployment/" + name, f"{name}={target}")
+        pod = {"containers": [{"name": name, "image": target["image"], "imagePullPolicy": target["imagePullPolicy"]}]}
+        if running["tcrPullSecret"] != target["tcrPullSecret"]:
+            secret = {"name": PULL_SECRET}
+            if not target["tcrPullSecret"]:
+                secret["$patch"] = "delete"
+            pod["imagePullSecrets"] = [secret]
+        kubectl("patch", "deployment/" + name, "--type=strategic", "-p",
+                json.dumps({"spec": {"template": {"spec": pod}}}))
     wait_for_rollout(name)
 
 
@@ -109,9 +142,18 @@ def clear_pending():
 
 def restore():
     previous = json.loads(PENDING.read_text())
-    validate_images(previous)
-    require_cached_images(previous.values())
-    current = current_images()
+    current = current_state()
+    # Older local-only releases journaled just the image reference of each workload.
+    if isinstance(previous, dict) and set(previous) == set(WORKLOADS) and all(
+        isinstance(image, str) and image for image in previous.values()
+    ):
+        legacy = release_state(previous)
+        for name, image in previous.items():
+            if not image.startswith(("gcfeed.local/", f"{IMAGE_PREFIX}-")):
+                legacy[name] = {**current[name], "image": image}
+        previous = legacy
+    validate_state(previous)
+    require_cached_images(value["image"] for value in previous.values())
     failures = []
     for name in WORKLOADS:
         try:
@@ -126,14 +168,17 @@ def restore():
     print("已恢复变更前的三个镜像。", flush=True)
 
 
-def update(revision):
-    desired = release_images(revision)
+def update(revision, tcr=None):
+    images = release_images(revision, tcr)
+    desired = release_state(images)
     if PENDING.exists():
         print("检测到未完成的更新，先恢复原镜像。", flush=True)
         restore()
-    current = current_images()
-    # Check both the target and the rollback tags in the node's own CRI store.
-    require_cached_images([*desired.values(), *current.values()])
+    current = current_state()
+    require_cached_images([*images.values(), *(value["image"] for value in current.values())])
+    if tcr is not None:
+        print("正在校验并预载 TCR 镜像。", flush=True)
+        verify_and_preload(revision, *tcr)
     if current == desired:
         for name in WORKLOADS:
             wait_for_rollout(name)
@@ -162,7 +207,8 @@ def update(revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sha", help="已导入本机的镜像所对应的完整 40 位 Git 提交号")
+    parser.add_argument("sha", help="完整的 40 位 Git 提交号，默认使用已导入本机的镜像")
+    parser.add_argument("--tcr", nargs=2, metavar=("API_DIGEST", "WEB_DIGEST"), help="使用两个 TCR 镜像摘要")
     args = parser.parse_args()
     if not SHA.fullmatch(args.sha):
         parser.error("提交号必须是 40 位小写十六进制值")
@@ -172,7 +218,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise UpdateError("已有另一个更新进程在运行") from None
-        update(args.sha)
+        update(args.sha, args.tcr)
 
 
 if __name__ == "__main__":

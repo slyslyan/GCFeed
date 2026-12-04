@@ -55,12 +55,14 @@ jobs:
       queue: max
     env:
       IMAGE_PREFIX: gcfeed.local/gcfeed
+      USE_TCR: ${{ vars.GCFEED_RELEASE_TRANSPORT == 'tcr' }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
       - name: Build local API and Web images
+        if: env.USE_TCR != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -78,10 +80,64 @@ jobs:
           build_image api GOPROXY=https://proxy.golang.org,direct
           build_image web NPM_CONFIG_REPLACE_REGISTRY_HOST=registry.npmmirror.com
 
-      - name: Stream both images to the production receiver
+      - name: Publish API and Web to private TCR
+        id: tcr
+        if: env.USE_TCR == 'true'
+        shell: bash
+        env:
+          TCR_PUSH_USER: ${{ secrets.TCR_PUSH_USER }}
+          TCR_PUSH_PASSWORD: ${{ secrets.TCR_PUSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          registry=ccr.ccs.tencentyun.com
+          namespace=slyslyan-gcfeed
+          check_private() {
+            local component status
+            for component in api web; do
+              status=$(curl -q --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+                --get --data-urlencode 'service=token-service' \
+                --data-urlencode "scope=repository:$namespace/gcfeed-$component:pull" "https://$registry/service/token")
+              if [[ "$status" != 401 && "$status" != 403 ]]; then
+                echo "::error::Anonymous pull-token request for gcfeed-$component returned HTTP $status. Expected an explicit denial."
+                exit 1
+              fi
+            done
+          }
+          check_private
+          : "${TCR_PUSH_USER:?missing TCR push user}" "${TCR_PUSH_PASSWORD:?missing TCR push password}"
+          umask 077
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/gcfeed-tcr.XXXXXX")
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$TCR_PUSH_PASSWORD" | docker login "$registry" -u "$TCR_PUSH_USER" --password-stdin
+          unset TCR_PUSH_USER TCR_PUSH_PASSWORD
+          docker buildx create --driver docker-container --use >/dev/null
+          publish() {
+            local component="$1" build_arg="$2" image="$registry/$namespace/gcfeed-$1" digest
+            docker buildx build --platform linux/amd64 --push --provenance=false --sbom=false \
+              --build-arg "$build_arg" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --cache-from "type=registry,ref=$image:buildcache" --cache-to type=inline \
+              --metadata-file "$DOCKER_CONFIG/$component.metadata" \
+              --tag "$image:$GITHUB_SHA" --tag "$image:buildcache" "apps/$component"
+            digest=$(jq -er '."containerimage.digest"' "$DOCKER_CONFIG/$component.metadata")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' |
+              jq -e --arg sha "$GITHUB_SHA" '.os == "linux" and .architecture == "amd64" and .config.Labels["org.opencontainers.image.revision"] == $sha' >/dev/null
+            docker buildx imagetools inspect "$image@$digest" --raw > "$DOCKER_CONFIG/$component.manifest"
+            printf '%s_digest=%s\n' "$component" "$digest" >> "$GITHUB_OUTPUT"
+          }
+          publish api GOPROXY=https://proxy.golang.org,direct
+          publish web NPM_CONFIG_REPLACE_REGISTRY_HOST=registry.npmmirror.com
+          check_private
+          bytes=$(jq -es '[.[].layers[]] | unique_by(.digest) | map(.size) | add' "$DOCKER_CONFIG/"*.manifest)
+          printf 'Private TCR manifests reference %s bytes of unique compressed image layers.\n' "$bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy images with the production receiver
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          API_DIGEST: ${{ steps.tcr.outputs.api_digest }}
+          WEB_DIGEST: ${{ steps.tcr.outputs.web_digest }}
           DEPLOY_HOST: ${{ vars.GCFEED_DEPLOY_HOST }}
           DEPLOY_PORT: ${{ vars.GCFEED_DEPLOY_PORT || '22' }}
           DEPLOY_USER: ${{ vars.GCFEED_DEPLOY_USER || 'root' }}
@@ -109,23 +165,34 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           unset DEPLOY_KEY DEPLOY_KNOWN_HOSTS
 
-          docker image save "$IMAGE_PREFIX-api:$GITHUB_SHA" "$IMAGE_PREFIX-web:$GITHUB_SHA" |
-            gzip -6 > "$archive"
-          gzip -t "$archive"
-          archive_bytes=$(wc -c < "$archive")
-          printf 'Prepared image archive: %s bytes.\n' "$archive_bytes"
+          ssh_cmd=(ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none
+            -o ProxyCommand=none -o ProxyJump=none -o ClearAllForwardings=yes
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=3
+            -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" -- "$DEPLOY_HOST")
+          if [[ "$USE_TCR" == true ]]; then
+            if [[ ! "$API_DIGEST" =~ ^sha256:[0-9a-f]{64}$ || ! "$WEB_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo '::error::Missing or invalid production image digest.'
+              exit 1
+            fi
+          else
+            docker image save "$IMAGE_PREFIX-api:$GITHUB_SHA" "$IMAGE_PREFIX-web:$GITHUB_SHA" |
+              gzip -6 > "$archive"
+            gzip -t "$archive"
+            archive_bytes=$(wc -c < "$archive")
+            printf 'Prepared image archive: %s bytes.\n' "$archive_bytes"
+          fi
           head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
           unset GH_TOKEN
           if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "::error::Commit $GITHUB_SHA is no longer the current main head. No images were transferred."
+            echo "::error::Commit $GITHUB_SHA is no longer the current main head. Deployment skipped."
             exit 1
           fi
-          python3 - "$archive" "$archive_bytes" ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
-              -o ProxyCommand=none -o ProxyJump=none -o ClearAllForwardings=yes \
-              -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no \
-              -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15 \
-              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-              -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" -- "$DEPLOY_HOST" "deploy $GITHUB_SHA" <<'PY'
+          if [[ "$USE_TCR" == true ]]; then
+            "${ssh_cmd[@]}" "deploy-tcr $GITHUB_SHA $API_DIGEST $WEB_DIGEST" </dev/null
+          else
+            python3 - "$archive" "$archive_bytes" "${ssh_cmd[@]}" "deploy $GITHUB_SHA" <<'PY'
           import subprocess
           import sys
 
@@ -145,4 +212,5 @@ jobs:
               if sent != total:
                   sys.exit("SSH exited before reading the complete archive.")
           PY
+          fi
           printf 'Production receiver successfully deployed `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
