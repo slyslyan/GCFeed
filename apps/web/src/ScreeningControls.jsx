@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { FallbackImage, Icon } from "./Interface.jsx";
 
 export function ScreeningControls({ entries, index, onSelect, gallery = false, disabled = false,
-  onOpenChange, loadingMore = false, pageError = false, onRetry }) {
+  onOpenChange, loadingMore = false, pageError = false, onRetry, restartHot = false }) {
   const [open, setOpen] = useState(false);
   const dialog = useRef(null);
   const trigger = useRef(null);
@@ -44,11 +44,11 @@ export function ScreeningControls({ entries, index, onSelect, gallery = false, d
         <Icon name="video_library" /><span>{label}</span>
         <small>{String(index + 1).padStart(2, "0")} <i>/</i> {String(entries.length).padStart(2, "0")}</small>
       </button>
-      {entries.length > 1 && <div className="feed-pager" aria-label="切换作品">
+      {(entries.length > 1 || restartHot) && <div className="feed-pager" aria-label="切换作品">
         <button type="button" disabled={disabled || index === 0} onClick={() => onSelect(index - 1)}
           aria-label={gallery ? "上一幅" : "上一条视频"}><Icon name="expand_more" className="point-up" /></button>
-        <button type="button" disabled={disabled || index === entries.length - 1} onClick={() => onSelect(index + 1)}
-          aria-label={gallery ? "下一幅" : "下一条视频"}><Icon name="expand_more" /></button>
+        <button type="button" disabled={disabled || (index === entries.length - 1 && !restartHot)} onClick={() => onSelect(index + 1)}
+          aria-label={restartHot ? "重新加载热榜" : gallery ? "下一幅" : "下一条视频"}><Icon name={restartHot ? "refresh" : "expand_more"} /></button>
       </div>}
       {open && <dialog ref={dialog} className="lineup-dialog" aria-label={label}
         onCancel={event => { event.preventDefault(); changeOpen(false); }}

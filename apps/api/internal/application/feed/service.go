@@ -6,7 +6,9 @@ import (
 	domainrecommendation "GCFeed/internal/domain/recommendation"
 	inframetrics "GCFeed/internal/infra/metrics"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -43,6 +45,7 @@ type FeedRequest struct {
 	Cursor        string
 	Limit         int
 	ViewerID      int64
+	DeviceID      string
 	ClientContext map[string]string
 }
 
@@ -70,7 +73,7 @@ type FeedCache interface {
 	SetCards(ctx context.Context, cards map[int64]*domainfeed.FeedCard, ttl time.Duration) error
 	GetStats(ctx context.Context, videoIDs []int64) (map[int64]*domainfeed.FeedStat, error)
 	SetStats(ctx context.Context, stats map[int64]*domainfeed.FeedStat, ttl time.Duration) error
-	ListHotWindowPage(ctx context.Context, windowEnd time.Time, offset int, limit int) ([]*domainfeed.FeedPageItem, error)
+	ListHotSnapshotPage(ctx context.Context, owner string, cursor domainfeed.HotCursor, limit int) ([]*domainfeed.FeedPageItem, error)
 	FilterDeletedVideos(ctx context.Context, videoIDs []int64) (map[int64]bool, error)
 }
 
@@ -125,10 +128,10 @@ type timelineCursorPayload struct {
 }
 
 type hotCursorPayload struct {
-	HotScore    int    `json:"hot_score"`
-	PublishedAt string `json:"published_at"`
-	VideoID     int64  `json:"video_id"`
-	WindowEnd   string `json:"window_end,omitempty"`
+	HotScore    int    `json:"hot_score,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	VideoID     int64  `json:"video_id,omitempty"`
+	SnapshotID  string `json:"snapshot_id,omitempty"`
 	Offset      int    `json:"offset,omitempty"`
 }
 
@@ -317,11 +320,11 @@ func (s *HotStrategy) List(ctx context.Context, req FeedRequest) (*FeedResult, e
 
 	var page *FeedPage
 	if s.cache != nil {
-		if strings.TrimSpace(req.Cursor) != "" && (parsedCursor == nil || parsedCursor.WindowEnd.IsZero()) {
+		page, err = s.listPageFromHotSnapshot(ctx, req, parsedCursor, limit)
+	} else {
+		if parsedCursor != nil && parsedCursor.SnapshotID != "" {
 			return nil, domainfeed.ErrInvalidCursor
 		}
-		page, err = s.listPageFromHotWindow(ctx, parsedCursor, limit)
-	} else {
 		page, err = s.listPageFromRepo(ctx, parsedCursor, limit)
 	}
 	if err != nil {
@@ -340,38 +343,39 @@ func (s *HotStrategy) List(ctx context.Context, req FeedRequest) (*FeedResult, e
 	}, nil
 }
 
-func (s *HotStrategy) listPageFromHotWindow(ctx context.Context, parsedCursor *domainfeed.HotCursor, limit int) (*FeedPage, error) {
-	windowEnd := time.Now().UTC().Truncate(time.Minute)
-	offset := 0
-	if parsedCursor != nil && !parsedCursor.WindowEnd.IsZero() {
-		windowEnd = parsedCursor.WindowEnd.UTC().Truncate(time.Minute)
-		offset = parsedCursor.Offset
+// 空游标开启新一轮。翻页只读对应版本的列表，不能把旧偏移量用到新榜上。
+func (s *HotStrategy) listPageFromHotSnapshot(ctx context.Context, req FeedRequest, cursor *domainfeed.HotCursor, limit int) (*FeedPage, error) {
+	if cursor == nil {
+		var id [16]byte
+		rand.Read(id[:])
+		cursor = &domainfeed.HotCursor{SnapshotID: hex.EncodeToString(id[:])}
+	} else if cursor.SnapshotID == "" {
+		return nil, domainfeed.ErrInvalidCursor
 	}
 
-	items, err := s.cache.ListHotWindowPage(ctx, windowEnd, offset, limit+1)
+	// 未传设备 ID 的旧客户端按本轮隔离，不能让所有游客共用用户 0。
+	owner := "guest:" + cursor.SnapshotID
+	if req.ViewerID > 0 {
+		owner = fmt.Sprintf("user:%d", req.ViewerID)
+	} else if deviceID := strings.TrimSpace(req.DeviceID); deviceID != "" {
+		owner = fmt.Sprintf("device:%x", sha256.Sum256([]byte(deviceID)))
+	}
+
+	items, err := s.cache.ListHotSnapshotPage(ctx, owner, *cursor, limit+1)
 	if err != nil {
 		return nil, ErrLoadFeedFailed
 	}
-
-	hasMore := len(items) > limit
-	if hasMore {
-		items = items[:limit]
+	if cursor.Offset > 0 && len(items) == 0 {
+		return nil, domainfeed.ErrHotSnapshotExpired
 	}
 
-	nextCursor := ""
-	if len(items) > 0 {
-		nextCursor = encodeHotWindowCursor(&domainfeed.HotCursor{
-			WindowEnd: windowEnd,
-			Offset:    offset + len(items),
-		})
+	page := &FeedPage{Scene: domainfeed.SceneHot, Items: items}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		page.HasMore = true
+		page.NextCursor = encodeHotSnapshotCursor(cursor.SnapshotID, cursor.Offset+limit)
 	}
-
-	return &FeedPage{
-		Scene:      domainfeed.SceneHot,
-		Items:      items,
-		NextCursor: nextCursor,
-		HasMore:    hasMore,
-	}, nil
+	return page, nil
 }
 
 func (s *HotStrategy) listPageFromRepo(ctx context.Context, parsedCursor *domainfeed.HotCursor, limit int) (*FeedPage, error) {
@@ -867,15 +871,15 @@ func parseHotCursor(raw string) (*domainfeed.HotCursor, error) {
 		return nil, domainfeed.ErrInvalidCursor
 	}
 
-	if strings.TrimSpace(payload.WindowEnd) != "" {
-		windowEnd, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.WindowEnd))
-		if err != nil || payload.Offset < 0 {
+	if payload.SnapshotID != "" || payload.Offset != 0 {
+		if len(payload.SnapshotID) != 32 || payload.Offset <= 0 || payload.Offset >= domainfeed.HotSnapshotSize ||
+			payload.PublishedAt != "" || payload.VideoID != 0 || payload.HotScore != 0 {
 			return nil, domainfeed.ErrInvalidCursor
 		}
-		return &domainfeed.HotCursor{
-			WindowEnd: windowEnd,
-			Offset:    payload.Offset,
-		}, nil
+		if _, err := hex.DecodeString(payload.SnapshotID); err != nil {
+			return nil, domainfeed.ErrInvalidCursor
+		}
+		return &domainfeed.HotCursor{SnapshotID: payload.SnapshotID, Offset: payload.Offset}, nil
 	}
 
 	publishedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.PublishedAt))
@@ -906,19 +910,8 @@ func encodeTimelineCursor(cursor *domainfeed.TimelineCursor) string {
 	return base64.RawURLEncoding.EncodeToString(content)
 }
 
-// encodeHotWindowCursor 把热榜滑动窗口位置编码成 URL 安全的游标字符串。
-func encodeHotWindowCursor(cursor *domainfeed.HotCursor) string {
-	if cursor == nil || cursor.WindowEnd.IsZero() || cursor.Offset < 0 {
-		return ""
-	}
-
-	content, err := json.Marshal(hotCursorPayload{
-		WindowEnd: cursor.WindowEnd.UTC().Format(time.RFC3339Nano),
-		Offset:    cursor.Offset,
-	})
-	if err != nil {
-		return ""
-	}
+func encodeHotSnapshotCursor(snapshotID string, offset int) string {
+	content, _ := json.Marshal(hotCursorPayload{SnapshotID: snapshotID, Offset: offset})
 	return base64.RawURLEncoding.EncodeToString(content)
 }
 

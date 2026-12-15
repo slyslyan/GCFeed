@@ -22,6 +22,7 @@ import (
 const hotWindowMinutes = 60
 const hotMinuteBucketTTL = 2 * time.Hour
 const hotWindowCacheTTL = 2 * time.Minute
+const hotSnapshotTTL = 30 * time.Minute
 const actionStateTTL = 30 * 24 * time.Hour
 const actionStatTTL = 24 * time.Hour
 const actionStatJSONTTL = 15 * time.Second
@@ -451,78 +452,92 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 	return items, true, nil
 }
 
+// 同一分钟内的刷新复用窗口聚合结果。增量与分钟桶一起更新，避免首次聚合时漏算或重复计分。
+var addHotScoreScript = redis.NewScript(`
+redis.call('ZINCRBY', KEYS[1], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+if KEYS[2] and redis.call('EXISTS', KEYS[2]) == 1 then
+	redis.call('ZINCRBY', KEYS[2], ARGV[1], ARGV[2])
+end
+return 1
+`)
+
 // AddHotScore 把一次互动热度写入 1 分钟粒度的热榜桶。
 func (c *FeedCache) AddHotScore(ctx context.Context, videoID int64, scoreDelta int, at time.Time) error {
 	if videoID <= 0 || scoreDelta == 0 {
 		return nil
 	}
 
-	key := hotMinuteKey(at)
-	if err := c.client.ZIncrBy(ctx, key, float64(scoreDelta), hotRankMember(videoID)).Err(); err != nil {
-		return err
+	keys := []string{hotMinuteKey(at)}
+	// 跨分钟到达的互动仍可能属于当前窗口。
+	now := time.Now().UTC().Truncate(time.Minute)
+	age := now.Sub(at.Truncate(time.Minute))
+	if age >= 0 && age < hotWindowMinutes*time.Minute {
+		keys = append(keys, hotWindowKey(now))
 	}
-	return c.client.Expire(ctx, key, hotMinuteBucketTTL).Err()
+	return addHotScoreScript.Run(ctx, c.client, keys, scoreDelta, hotRankMember(videoID), int(hotMinuteBucketTTL/time.Second)).Err()
 }
 
-// ListHotWindowPage 合并最近 60 个分钟桶，返回一小时滑动窗口内的热榜页。
-func (c *FeedCache) ListHotWindowPage(ctx context.Context, windowEnd time.Time, offset int, limit int) ([]*domainfeed.FeedPageItem, error) {
-	items := []*domainfeed.FeedPageItem{}
-	if limit <= 0 {
-		return items, nil
-	}
-	if offset < 0 {
-		offset = 0
+// 首屏原子替换列表和版本。窗口保留负分，避免后续加分时丢掉之前的抵扣。
+var createHotSnapshotScript = redis.NewScript(`
+local list, version, window = KEYS[1], KEYS[2], KEYS[3]
+if redis.call('EXISTS', window) == 0 then
+	redis.call('ZUNIONSTORE', window, #KEYS - 3, unpack(KEYS, 4))
+	redis.call('EXPIRE', window, ARGV[5])
+end
+local ids = redis.call('ZREVRANGEBYSCORE', window, '+inf', '(0', 'LIMIT', 0, ARGV[4])
+redis.call('DEL', list, version)
+if #ids == 0 then return {} end
+-- 排名时补零保证同分按 ID 倒序。列表只保留原始 ID，避免转成 Lua 浮点数丢失精度。
+for i = 1, #ids do ids[i] = string.gsub(ids[i], '^0+', '') end
+redis.call('RPUSH', list, unpack(ids))
+redis.call('EXPIRE', list, ARGV[3])
+redis.call('SET', version, ARGV[1], 'EX', ARGV[3])
+return redis.call('LRANGE', list, 0, ARGV[2])
+`)
+
+// 校验和读取必须原子执行，否则并发刷新时可能将旧游标应用到新列表。
+var readHotSnapshotScript = redis.NewScript(`
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {} end
+local ids = redis.call('LRANGE', KEYS[1], ARGV[2], ARGV[3])
+if #ids > 0 then
+	redis.call('EXPIRE', KEYS[1], ARGV[4])
+	redis.call('EXPIRE', KEYS[2], ARGV[4])
+end
+return ids
+`)
+
+// ListHotSnapshotPage 只在首屏取一次 Top 100，后续分页不再依赖分钟桶或窗口缓存。
+func (c *FeedCache) ListHotSnapshotPage(ctx context.Context, owner string, cursor domainfeed.HotCursor, limit int) ([]*domainfeed.FeedPageItem, error) {
+	if owner == "" || cursor.SnapshotID == "" || cursor.Offset < 0 || cursor.Offset >= domainfeed.HotSnapshotSize || limit <= 0 {
+		return nil, domainfeed.ErrInvalidCursor
 	}
 
-	windowEnd = windowEnd.UTC().Truncate(time.Minute)
-	windowKey := hotWindowKey(windowEnd)
-	exists, err := c.client.Exists(ctx, windowKey).Result()
+	key := "feed:hot:snapshot:v1:" + owner
+	keys := []string{key, key + ":version"}
+	ttl := int(hotSnapshotTTL / time.Second)
+	var cmd *redis.Cmd
+	if cursor.Offset == 0 {
+		now := time.Now().UTC().Truncate(time.Minute)
+		keys = append(keys, hotWindowKey(now))
+		keys = append(keys, hotWindowMinuteKeys(now)...)
+		cmd = createHotSnapshotScript.Run(ctx, c.client, keys, cursor.SnapshotID, limit-1, ttl,
+			domainfeed.HotSnapshotSize, int(hotWindowCacheTTL/time.Second))
+	} else {
+		cmd = readHotSnapshotScript.Run(ctx, c.client, keys, cursor.SnapshotID, cursor.Offset, cursor.Offset+limit-1, ttl)
+	}
+	ids, err := cmd.StringSlice()
 	if err != nil {
 		return nil, err
 	}
-	if exists == 0 {
-		if err := c.rebuildHotWindow(ctx, windowKey, windowEnd); err != nil {
-			return nil, err
-		}
-	}
 
-	return c.listHotWindowPage(ctx, windowKey, offset, limit)
-}
-
-func (c *FeedCache) rebuildHotWindow(ctx context.Context, windowKey string, windowEnd time.Time) error {
-	if _, err := c.client.ZUnionStore(ctx, windowKey, &redis.ZStore{
-		Keys:      hotWindowMinuteKeys(windowEnd),
-		Aggregate: "SUM",
-	}).Result(); err != nil {
-		return err
-	}
-
-	pipe := c.client.Pipeline()
-	pipe.ZRemRangeByScore(ctx, windowKey, "-inf", "0")
-	pipe.Expire(ctx, windowKey, hotWindowCacheTTL)
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
-func (c *FeedCache) listHotWindowPage(ctx context.Context, windowKey string, offset int, limit int) ([]*domainfeed.FeedPageItem, error) {
-	items := []*domainfeed.FeedPageItem{}
-	values, err := c.client.ZRevRangeWithScores(ctx, windowKey, int64(offset), int64(offset+limit-1)).Result()
-	if err != nil {
-		return nil, err
-	}
-	for _, value := range values {
-		member, ok := value.Member.(string)
-		if !ok {
-			continue
-		}
+	items := make([]*domainfeed.FeedPageItem, 0, len(ids))
+	for _, member := range ids {
 		videoID, ok := hotRankVideoID(member)
 		if !ok {
-			continue
+			return nil, fmt.Errorf("invalid video ID in hot snapshot")
 		}
-		items = append(items, &domainfeed.FeedPageItem{
-			VideoID:  videoID,
-			HotScore: int(value.Score),
-		})
+		items = append(items, &domainfeed.FeedPageItem{VideoID: videoID})
 	}
 	return items, nil
 }
@@ -951,7 +966,7 @@ func hotMinuteKey(at time.Time) string {
 }
 
 func hotWindowKey(windowEnd time.Time) string {
-	return fmt.Sprintf("feed:hot:window:v1:%d", windowEnd.UTC().Truncate(time.Minute).Unix())
+	return fmt.Sprintf("feed:hot:window:v2:%d", windowEnd.UTC().Truncate(time.Minute).Unix())
 }
 
 func hotWindowMinuteKeys(windowEnd time.Time) []string {

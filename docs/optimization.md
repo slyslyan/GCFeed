@@ -92,7 +92,7 @@ Redis 用于读性能和短期状态，RabbitMQ 用于削峰和异步落库，My
 | 场景 | 排序 | 游标字段 |
 | --- | --- | --- |
 | Timeline | `published_at DESC, id DESC` | `published_at`、`video_id` |
-| Hot | `hot_score DESC, video_id DESC` | `window_end`、`offset` |
+| Hot | `hot_score DESC, video_id DESC` | `snapshot_id`、`offset` |
 | Recommend | 双塔相似度、发布时间、视频 ID；分页后同作者打散 | 模型版本、`rank_score`、`published_at`、`video_id` |
 | 评论 | `created_at DESC, id DESC` | `created_at`、`comment_id` |
 
@@ -166,10 +166,12 @@ Key：
 
 ```text
 feed:hot:minute:v1:{yyyyMMddHHmm}
-feed:hot:window:v1:{windowEndUnix}
+feed:hot:window:v2:{windowEndUnix}
+feed:hot:snapshot:v1:{owner}
+feed:hot:snapshot:v1:{owner}:version
 ```
 
-读取时合并最近 60 个分钟桶，移除分数小于等于 0 的条目，再按分数倒序分页。
+首屏从最近 60 个分钟桶的聚合榜中取正分 Top 100，按账号或游客设备写入 Redis List。后续按版本和偏移量分页，窗口重建不会改变当前顺序。手动刷新或读完后继续浏览会开启新一轮。详见 [Feed 模块的热榜快照](modules/feed.md#5-hot-访问优化)。
 
 ## 10. 监控指标
 

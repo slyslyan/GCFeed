@@ -216,9 +216,13 @@ sequenceDiagram
   C->>R: GET /api/feed-items?scene=hot&limit=10
   R->>H: Feed.ListFeedItems
   H->>S: GetFeed(scene=hot)
-  S->>Redis: ZUNIONSTORE 最近 60 个分钟桶
-  S->>Redis: ZREVRANGE 热榜窗口
-  S-->>H: 返回一小时热榜 items + cursor
+  alt 空游标
+    S->>Redis: 复用当前窗口，缺失时合并最近 60 个分钟桶
+    S->>Redis: 取正分 Top 100，原子替换个人 List 和版本
+  else 续页
+    S->>Redis: 校验版本，LRANGE 读取并续期
+  end
+  S-->>H: 返回热榜 items 和下一页游标
   H-->>C: 返回 hot feed items
 ```
 

@@ -452,3 +452,116 @@ func TestSetActionStateLua(t *testing.T) {
 		}
 	})
 }
+
+// TestHotSnapshotRedis 使用独立空库，避免污染当前分钟的实际热榜。
+func TestHotSnapshotRedis(t *testing.T) {
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("TEST_REDIS_ADDR not set, skip Redis integration test")
+	}
+	ctx := context.Background()
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: 15})
+	t.Cleanup(func() { _ = client.Close() })
+	if n, err := client.DBSize(ctx).Result(); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
+		t.Skip("hot snapshot test requires an empty Redis DB 15")
+	}
+	cache := NewFeedCache(client)
+	const list = "feed:hot:snapshot:v1:user:42"
+	const version = list + ":version"
+	keys := []string{list, version}
+	t.Cleanup(func() { client.Del(ctx, keys...) })
+	add := func(id int64, delta int, at time.Time) {
+		t.Helper()
+		keys = append(keys, hotMinuteKey(at))
+		if err := cache.AddHotScore(ctx, id, delta, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := func(id string, offset, count int) []int64 {
+		t.Helper()
+		if offset == 0 {
+			keys = append(keys, hotWindowKey(time.Now()))
+		}
+		rows, err := cache.ListHotSnapshotPage(ctx, "user:42", domainfeed.HotCursor{SnapshotID: id, Offset: offset}, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result []int64
+		for _, row := range rows {
+			result = append(result, row.VideoID)
+		}
+		return result
+	}
+
+	// 跨桶抵消、负分和窗口外的数据都不入榜。
+	now := time.Now()
+	add(200, 1000, now.Add(-65*time.Minute))
+	add(201, 3, now.Add(-2*time.Minute))
+	add(201, -3, now)
+	add(202, -5, now)
+	if got := page("empty", 0, 10); len(got) != 0 {
+		t.Fatalf("unexpected nonpositive or expired rows: %v", got)
+	}
+	add(202, 4, time.Now())
+	for i := int64(1); i <= 101; i++ {
+		add(i, 3, time.Now())
+	}
+	if got := page("first", 0, 10); len(got) != 10 || got[0] != 101 || got[9] != 92 {
+		t.Fatalf("tie order: %v", got)
+	}
+	if n, err := client.LLen(ctx, list).Result(); err != nil || n != 100 {
+		t.Fatalf("snapshot size = %d, err = %v", n, err)
+	}
+
+	// 更新当分钟分数，同时缩短过期时间，旧榜要保持顺序并续期。
+	add(1, 500, time.Now().Add(-time.Minute))
+	add(200, 1000, time.Now().Add(-65*time.Minute))
+	add(101, -3, time.Now())
+	for _, key := range []string{list, version} {
+		if !client.Expire(ctx, key, time.Minute).Val() {
+			t.Fatalf("missing %s", key)
+		}
+	}
+	if got := page("first", 90, 11); len(got) != 10 || got[0] != 11 || got[9] != 2 {
+		t.Fatalf("unexpected tail: %v", got)
+	}
+	for _, key := range []string{list, version} {
+		if ttl := client.TTL(ctx, key).Val(); ttl < hotSnapshotTTL-time.Minute || ttl > hotSnapshotTTL {
+			t.Fatalf("ttl(%s) = %s", key, ttl)
+		}
+	}
+
+	if got := page("second", 0, 3); !slices.Equal(got, []int64{1, 100, 99}) {
+		t.Fatalf("refresh: %v", got)
+	}
+	if got := page("first", 1, 3); len(got) != 0 {
+		t.Fatalf("stale cursor read new list: %v", got)
+	}
+	// 读与刷新并发时，旧游标只允许返回旧结果或失效信号。
+	const largeID int64 = 9007199254740993
+	add(largeID, 10000, time.Now())
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			rows, err := cache.ListHotSnapshotPage(ctx, "user:42", domainfeed.HotCursor{SnapshotID: "second", Offset: 1}, 1)
+			if err != nil || (len(rows) > 0 && rows[0].VideoID != 100) {
+				t.Errorf("cross-version read: rows=%v err=%v", rows, err)
+			}
+		})
+	}
+	close(start)
+	got := page("third", 0, 2)
+	wg.Wait()
+	if !slices.Equal(got, []int64{largeID, 1}) {
+		t.Fatalf("large video ID or new order lost: %v", got)
+	}
+
+	client.Del(ctx, list)
+	if got := page("third", 1, 3); len(got) != 0 || client.Exists(ctx, list).Val() != 0 {
+		t.Fatalf("missing snapshot must not rebuild on continuation: %v", got)
+	}
+}

@@ -228,3 +228,40 @@ test("refreshing the same viewer retries the original event with the new token",
   assert.equal(calls[2].options.headers.Authorization, `Bearer ${nextToken}`);
   assert.equal(calls[0].options.body, calls[2].options.body);
 });
+
+test("hot pages and refreshes reuse the browser ID only for anonymous hot requests", async () => {
+  const app = loadApp();
+  const storage = new Map();
+  const requests = [];
+  app.context.URLSearchParams = URLSearchParams;
+  app.context.crypto = { getRandomValues: bytes => bytes.fill(storage.size + 1) };
+  app.context.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  app.context.apiRequest = async (path, options) => requests.push(plain({ path, options }));
+  await app.context.fetchFeedPage("hot", "");
+  await app.context.fetchFeedPage("hot", "", "next");
+  await app.context.fetchFeedPage("hot", "");
+  await app.context.fetchFeedPage("hot", "account-token");
+  await app.context.fetchFeedPage("timeline", "");
+  const devices = requests.map(request => request.options.headers?.["X-Device-ID"]);
+  assert.match(devices[0], /^[a-f0-9]{32}$/);
+  assert.deepEqual(devices, [devices[0], devices[0], devices[0], undefined, undefined]);
+  assert.match(requests[1].path, /cursor=next/);
+  assert.doesNotMatch(requests[2].path, /cursor=/);
+});
+
+test("expired login on hot pagination retries the same cursor after token refresh", async () => {
+  const app = loadApp();
+  const calls = [];
+  app.context.URLSearchParams = URLSearchParams;
+  const renewed = accessToken(42, "renewed");
+  app.context.fetch = async (path, options) => {
+    calls.push(plain({ path, options }));
+    if (path === "/api/sessions/refresh") return jsonResponse(200, { access_token: renewed });
+    return calls.length === 1 ? jsonResponse(401, {}) : jsonResponse(200, { items: [] });
+  };
+  await app.context.fetchFeedPage("hot", accessToken(42, "expired"), "same-version");
+  assert.equal(calls.length, 3);
+  assert.match(calls[0].path, /cursor=same-version/);
+  assert.equal(calls[2].path, calls[0].path);
+  assert.equal(calls[2].options.headers.Authorization, `Bearer ${renewed}`);
+});

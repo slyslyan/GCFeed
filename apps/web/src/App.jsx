@@ -6,6 +6,7 @@ import { ScreeningControls } from "./ScreeningControls.jsx";
 
 const TOKEN_KEY = "gcfeed.accessToken";
 const USER_KEY = "gcfeed.user";
+const DEVICE_KEY = "gcfeed.deviceID";
 const PUBLIC_PROFILE_KEY = "gcfeed.publicProfiles";
 const FEED_TRANSITION_MS = 320;
 const DEFAULT_PLAYBACK_CONFIG = {
@@ -353,9 +354,15 @@ function FeedPage({ feedScene, session, onNavigate }) {
   const preloadedVideoRef = useRef(new Set());
   const currentFeedScene = FEED_SCENES.find((scene) => scene.key === feedScene) || FEED_SCENES[0];
 
+  // 同一账号静默续签 token 时保留当前热榜，只在切换身份时重新取首屏。
+  const feedIdentity = feedScene === "hot" && session.token ? accessTokenUserID(session.token) || session.token : session.token;
+  const tokenRef = useRef(session.token);
+  tokenRef.current = session.token;
+
   const loadFeed = useCallback(() => {
     let live = true;
-    if (requiresAuthFeed(feedScene) && !session.token) {
+    const token = tokenRef.current;
+    if (requiresAuthFeed(feedScene) && !token) {
       setSwipe(null);
       setItems([]);
       setIndex(0);
@@ -372,6 +379,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
 
     const requestID = createFeedRequestID(feedScene);
     feedRequestIDRef.current = requestID;
+    dragRef.current = null;
     exposedRef.current = new Set();
     loadingMoreRef.current = false;
     setFeedRequestID(requestID);
@@ -385,7 +393,9 @@ function FeedPage({ feedScene, session, onNavigate }) {
     setCommentsOpen(false);
     setFeedState("loading");
     setPageError(false);
-    fetchFeedPage(feedScene, session.token, "", requestID)
+    // StrictMode 会立即清理首次 effect，避免被取消的请求覆盖有效快照。
+    Promise.resolve()
+      .then(() => live && fetchFeedPage(feedScene, token, "", requestID))
       .then((data) => {
         if (!live) return;
         const nextItems = (data.items || []).map((item) => mapFeedItem(item, feedScene, requestID));
@@ -417,7 +427,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
       live = false;
       feedRequestIDRef.current = "";
     };
-  }, [feedScene, session.token]);
+  }, [feedScene, feedIdentity]);
 
   const loadMoreFeed = useCallback(() => {
     if (loadingMoreRef.current || feedState !== "ready" || !hasMore || !nextCursor || requiresAuthFeed(feedScene) && !session.token) {
@@ -440,6 +450,12 @@ function FeedPage({ feedScene, session, onNavigate }) {
       })
       .catch((error) => {
         if (requestID !== feedRequestIDRef.current) return;
+        if (feedScene === "hot" && error.status === 410) {
+          // 快照过期或已被另一端刷新。保留已加载的内容，刷到末尾再开新一轮。
+          setNextCursor("");
+          setHasMore(false);
+          return;
+        }
         setPageError(true);
         if (error.status === 401 && requiresAuthFeed(feedScene)) {
           session.clearAuth();
@@ -511,10 +527,12 @@ function FeedPage({ feedScene, session, onNavigate }) {
   }, [onNavigate, session.clearAuth, session.token]);
 
   useEffect(() => {
-    if (feedState === "ready" && items.length > 0 && index >= items.length - 3) {
+    // 一整页都被删除过滤时继续沿原游标前进，预取本身不触发换榜。
+    if (feedState === "ready" && !loadingMore && !pageError &&
+        (items.length > 0 || feedScene === "hot") && index >= items.length - 3) {
       loadMoreFeed();
     }
-  }, [feedState, index, items.length, loadMoreFeed]);
+  }, [feedScene, feedState, index, items.length, loadingMore, pageError, loadMoreFeed]);
 
   useEffect(() => {
     return () => {
@@ -748,8 +766,17 @@ function FeedPage({ feedScene, session, onNavigate }) {
     return feedMainRef.current?.clientHeight || window.innerHeight || 1;
   }
 
+  const refresh = () => setRevision(value => value + 1);
+  const canRestartHot = feedScene === "hot" && feedState === "ready" && items.length > 0 &&
+    index === items.length - 1 && !hasMore && !loadingMore && !pageError;
+
   function moveTo(nextIndex) {
-    if (swipe || nextIndex === index || nextIndex < 0 || nextIndex >= items.length) return;
+    if (swipe || nextIndex === index || nextIndex < 0) return;
+    if (nextIndex === items.length && canRestartHot) {
+      refresh();
+      return;
+    }
+    if (nextIndex >= items.length) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       setIndex(nextIndex);
       return;
@@ -830,12 +857,13 @@ function FeedPage({ feedScene, session, onNavigate }) {
     if (!drag.direction) {
       if (Math.abs(delta) < 8 || Math.abs(delta) <= horizontal) return;
       const next = drag.fromIndex + (delta < 0 ? 1 : -1);
-      if (next < 0 || next >= items.length) return;
+      if (next < 0 || (next >= items.length && !canRestartHot)) return;
+      drag.restartHot = next === items.length;
       drag.direction = delta < 0 ? "next" : "prev";
       drag.toIndex = next;
       drag.height = getStageHeight();
     }
-    if (!drag.reduceMotion) {
+    if (!drag.reduceMotion && !drag.restartHot) {
       setSwipe({
         fromIndex: drag.fromIndex, toIndex: drag.toIndex, direction: drag.direction,
         height: drag.height, offset: clampSwipeOffset(drag.direction, delta, drag.height), settling: ""
@@ -860,7 +888,12 @@ function FeedPage({ feedScene, session, onNavigate }) {
     const elapsed = Math.max(1, event.timeStamp - drag.startTime);
     const crossedThreshold = distance >= Math.min(drag.height * .20, 160);
     const flicked = distance >= 38 && distance / elapsed >= .46;
-    settleSwipe(drag, event.type !== "pointercancel" && (crossedThreshold || flicked));
+    const commit = event.type === "pointerup" && (crossedThreshold || flicked);
+    if (drag.restartHot) {
+      if (commit && canRestartHot) refresh();
+      return;
+    }
+    settleSwipe(drag, commit);
   }
 
   useEffect(() => {
@@ -874,7 +907,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
       switch (event.key.toLowerCase()) {
         case "arrowdown":
         case "j":
-          if (index === items.length - 1) break;
+          if (index === items.length - 1 && !canRestartHot) break;
           event.preventDefault();
           moveTo(index + 1);
           break;
@@ -901,14 +934,11 @@ function FeedPage({ feedScene, session, onNavigate }) {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [index, items.length, toggleInteraction, swipe]);
+  }, [index, items.length, toggleInteraction, swipe, canRestartHot]);
 
   useEffect(() => {
     const stage = feedMainRef.current;
-    if (!stage || feedState !== "ready" || items.length < 2) {
-      wheelGesture.current = null;
-      return;
-    }
+    if (!stage || feedState !== "ready" || (items.length < 2 && !canRestartHot)) return;
     function onWheel(event) {
       if (!event.cancelable || event.ctrlKey || event.metaKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
       const direction = Math.sign(event.deltaY);
@@ -922,16 +952,15 @@ function FeedPage({ feedScene, session, onNavigate }) {
       }
       wheelGesture.current = null;
       const next = index + direction;
-      if (swipe || next < 0 || next >= items.length) return;
+      if (swipe || next < 0 || (next >= items.length && !canRestartHot)) return;
       event.preventDefault();
       wheelGesture.current = { direction, time: now };
       moveTo(next);
     }
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
-  }, [feedState, index, items.length, swipe]);
+  }, [feedState, index, items.length, swipe, canRestartHot]);
 
-  const refresh = () => setRevision(value => value + 1);
   const localCollection = feedScene === "timeline" && (feedState === "error" || (feedState === "ready" && !items.length));
   const lineup = useMemo(() => items.map(item => ({
     id: item.video_id,
@@ -989,7 +1018,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
           {feedState === "error" && <FeedMessage icon="sync_problem" title="视频暂时无法加载" action="重新加载" onAction={refresh} />}
           {feedState === "ready" && !items.length && <FeedMessage icon="video_library" title={feedScene === "following" ? "关注的创作者还没有发布视频" : "这个频道暂时没有视频"} action="刷新" onAction={refresh} />}
           {visibleCurrent && feedState === "ready" && <div className={`feed-stage-wrap ${swipe ? "swiping" : ""}`}
-            data-swipe={items.length > 1 || undefined}>
+            data-swipe={items.length > 1 || canRestartHot || undefined}>
             <div className="feed-stage-track" style={trackStyle}>
               {swipe?.direction === "prev" && visibleNext && stage(visibleNext, false)}
               {stage(visibleCurrent, !swipe)}
@@ -999,7 +1028,7 @@ function FeedPage({ feedScene, session, onNavigate }) {
         </section>
         {current && feedState === "ready" && !commentsOpen && <>
           <button className="stream-refresh" type="button" aria-label="刷新" title="刷新视频" onClick={refresh}><Icon name="refresh" /></button>
-          <ScreeningControls entries={lineup} index={index} onSelect={moveTo} disabled={Boolean(swipe)}
+          <ScreeningControls entries={lineup} index={index} onSelect={moveTo} disabled={Boolean(swipe)} restartHot={canRestartHot}
             loadingMore={loadingMore} pageError={pageError} onRetry={loadMoreFeed} onOpenChange={onLineupChange} />
           {pageError && index === items.length - 1 && <div className="page-retry" role="status">
             更多视频加载失败 <button type="button" onClick={loadMoreFeed}>重试</button>
@@ -2385,6 +2414,21 @@ function createFeedRequestID(scene) {
   return `web-${scene}-${Date.now()}-${random}`;
 }
 
+// Web 端使用本浏览器持久化的随机 ID，清除站点数据后会生成新 ID。
+function guestDeviceID() {
+  const stored = localStorage.getItem(DEVICE_KEY);
+  if (stored) return stored;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  try {
+    localStorage.setItem(DEVICE_KEY, id);
+  } catch {
+    // 存储空间不足时沿用无设备标识的游标模式。
+    return "";
+  }
+  return id;
+}
+
 async function fetchFeedPage(scene, token, cursor = "", requestID = "") {
   const limit = 10;
   if (scene === "recommend") {
@@ -2406,7 +2450,8 @@ async function fetchFeedPage(scene, token, cursor = "", requestID = "") {
   if (cursor) {
     params.set("cursor", cursor);
   }
-  return apiRequest(`/api/feed-items?${params.toString()}`, { token });
+  const headers = scene === "hot" && !token ? { "X-Device-ID": guestDeviceID() } : {};
+  return apiRequest(`/api/feed-items?${params.toString()}`, { token, headers });
 }
 
 async function fetchMessages(token, cursor = "") {

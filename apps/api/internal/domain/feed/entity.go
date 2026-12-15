@@ -6,6 +6,7 @@ import (
 )
 
 const MaxLimit = 100
+const HotSnapshotSize = 100
 
 // BigCreatorFollowerThreshold 定义大 V 阈值，粉丝数达到该值的作者走关注流拉模式。
 const BigCreatorFollowerThreshold = 10000
@@ -83,12 +84,12 @@ type TimelineCursor struct {
 	VideoID     int64
 }
 
-// HotCursor 保存热榜分页所需的排序字段。
+// HotCursor 用快照版本与偏移量读取 Redis，未启用缓存时用分数、发布时间和 ID 查库。
 type HotCursor struct {
 	HotScore    int
 	PublishedAt time.Time
 	VideoID     int64
-	WindowEnd   time.Time
+	SnapshotID  string
 	Offset      int
 }
 

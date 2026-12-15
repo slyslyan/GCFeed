@@ -2,7 +2,9 @@ package test
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"sync"
 	"testing"
@@ -57,12 +59,18 @@ type memoryFeedRepo struct {
 	followingPullAuthorCalls int
 }
 
+type memoryHotSnapshot struct {
+	id    string
+	items []*domainfeed.FeedPageItem
+}
+
 type memoryFeedCache struct {
 	mu             sync.Mutex
 	pages          map[string]*applicationfeed.FeedPage
 	cards          map[int64]*domainfeed.FeedCard
 	stats          map[int64]*domainfeed.FeedStat
 	hotItems       []*domainfeed.FeedPageItem
+	hotSnapshots   map[string]memoryHotSnapshot
 	followingInbox map[int64][]*domainfeed.FeedPageItem
 	authorOutbox   map[int64][]*domainfeed.FeedPageItem
 	deleted        map[int64]struct{}
@@ -81,6 +89,7 @@ func newMemoryFeedRepo(items []*domainfeed.FeedItem) *memoryFeedRepo {
 func newMemoryFeedCache() *memoryFeedCache {
 	return &memoryFeedCache{
 		pages:          map[string]*applicationfeed.FeedPage{},
+		hotSnapshots:   map[string]memoryHotSnapshot{},
 		cards:          map[int64]*domainfeed.FeedCard{},
 		stats:          map[int64]*domainfeed.FeedStat{},
 		followingInbox: map[int64][]*domainfeed.FeedPageItem{},
@@ -294,22 +303,19 @@ func (c *memoryFeedCache) SetHotWindowItems(items []*domainfeed.FeedPageItem) {
 	c.hotItems = cloneFeedPageItems(items)
 }
 
-func (c *memoryFeedCache) ListHotWindowPage(ctx context.Context, windowEnd time.Time, offset int, limit int) ([]*domainfeed.FeedPageItem, error) {
+func (c *memoryFeedCache) ListHotSnapshotPage(ctx context.Context, owner string, cursor domainfeed.HotCursor, limit int) ([]*domainfeed.FeedPageItem, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	items := cloneFeedPageItems(c.hotItems)
-	if offset < 0 {
-		offset = 0
+	if cursor.Offset == 0 {
+		n := min(len(c.hotItems), domainfeed.HotSnapshotSize)
+		c.hotSnapshots[owner] = memoryHotSnapshot{cursor.SnapshotID, cloneFeedPageItems(c.hotItems[:n])}
 	}
-	if offset >= len(items) || limit <= 0 {
-		return []*domainfeed.FeedPageItem{}, nil
+	snapshot := c.hotSnapshots[owner]
+	if snapshot.id != cursor.SnapshotID || cursor.Offset >= len(snapshot.items) {
+		return nil, nil
 	}
-	end := offset + limit
-	if end > len(items) {
-		end = len(items)
-	}
-	return items[offset:end], nil
+	return cloneFeedPageItems(snapshot.items[cursor.Offset:min(cursor.Offset+limit, len(snapshot.items))]), nil
 }
 
 func (c *memoryFeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, authorIDs []int64, cursor *domainfeed.TimelineCursor, limit int) ([]*domainfeed.FeedPageItem, bool, error) {
@@ -671,8 +677,8 @@ func TestHotFeedScene(t *testing.T) {
 	}
 }
 
-// TestHotFeedWindowCache 覆盖热榜从 Redis 窗口页读取并继续批量组装卡片。
-func TestHotFeedWindowCache(t *testing.T) {
+// 无设备标识的旧客户端也能用同一轮游标继续翻页。
+func TestHotFeedSnapshotWithoutDevice(t *testing.T) {
 	repo := newMemoryFeedRepo(seedHotFeedItems())
 	cache := newMemoryFeedCache()
 	cache.SetHotWindowItems([]*domainfeed.FeedPageItem{
@@ -697,13 +703,105 @@ func TestHotFeedWindowCache(t *testing.T) {
 		t.Fatalf("unexpected hot repo calls: %d", repo.HotCalls())
 	}
 
+	cache.SetHotWindowItems([]*domainfeed.FeedPageItem{{VideoID: 3}, {VideoID: 2}, {VideoID: 1}})
+	requireStatus(t, performJSONRequest(router, http.MethodGet, "/api/feed-items?scene=hot", "", ""), http.StatusOK)
 	secondPageResponse := performJSONRequest(router, http.MethodGet, "/api/feed-items?scene=hot&cursor="+firstPage.NextCursor+"&limit=2", "", "")
 	requireStatus(t, secondPageResponse, http.StatusOK)
 
 	var secondPage feedAPIResponse
 	decodeJSON(t, secondPageResponse, &secondPage)
-	if len(secondPage.Items) != 1 || secondPage.Items[0].VideoID != 3 || secondPage.HasMore {
-		t.Fatalf("unexpected hot window second page response: %+v", secondPage)
+	if len(secondPage.Items) != 1 || secondPage.Items[0].VideoID != 3 || secondPage.HasMore || secondPage.NextCursor != "" {
+		t.Fatalf("unexpected hot snapshot second page response: %+v", secondPage)
+	}
+}
+
+func TestHotSnapshotPagination(t *testing.T) {
+	cache := newMemoryFeedCache()
+	repo := newMemoryFeedRepo(seedHotFeedItems())
+	cache.SetHotWindowItems([]*domainfeed.FeedPageItem{{VideoID: 1}, {VideoID: 2}, {VideoID: 3}})
+	router, jwt := newFeedRouterWithServiceAndJWT(t, applicationfeed.New(repo, applicationfeed.WithFeedCache(cache)))
+	token := signTestToken(t, jwt, 42)
+	page := func(device, token, cursor string, status int) feedAPIResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/feed-items?scene=hot&limit=1&cursor="+cursor, nil)
+		req.Header.Set("X-Device-ID", device)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		requireStatus(t, resp, status)
+		var data feedAPIResponse
+		if status == http.StatusOK {
+			decodeJSON(t, resp, &data)
+		}
+		return data
+	}
+
+	a := page("A", "", "", http.StatusOK)
+	if len(a.Items) != 1 || a.Items[0].VideoID != 1 || !a.HasMore || a.NextCursor == "" {
+		t.Fatalf("unexpected first page: %+v", a)
+	}
+	user := page("A", token, "", http.StatusOK)
+	cache.SetHotWindowItems([]*domainfeed.FeedPageItem{{VideoID: 3}, {VideoID: 1}})
+	b := page("B", "", "", http.StatusOK)
+	if len(b.Items) != 1 || b.Items[0].VideoID != 3 {
+		t.Fatalf("new viewer got stale ranking: %+v", b)
+	}
+	page("B", "", a.NextCursor, http.StatusGone)
+	page("A", token, a.NextCursor, http.StatusGone)
+	page("A", "expired-token", user.NextCursor, http.StatusUnauthorized)
+	page("B", signTestToken(t, jwt, 43), user.NextCursor, http.StatusGone)
+	// 两个查询入口共享相同的用户身份与游标协议。
+	resp := performJSONRequest(router, http.MethodPost, "/api/feed-queries",
+		`{"scene":"hot","limit":1,"cursor":"`+user.NextCursor+`"}`, token)
+	requireStatus(t, resp, http.StatusOK)
+	var query feedAPIResponse
+	decodeJSON(t, resp, &query)
+	if len(query.Items) != 1 || query.Items[0].VideoID != 2 || resp.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("unexpected hot query: %+v", query)
+	}
+	// 登录身份优先，同一账号跨设备继续读原榜。
+	if p := page("B", token, user.NextCursor, http.StatusOK); len(p.Items) != 1 || p.Items[0].VideoID != 2 {
+		t.Fatalf("lost user snapshot: %+v", p)
+	}
+	cache.MarkVideoDeletedForTest(2)
+	deleted := page("A", "", a.NextCursor, http.StatusOK)
+	if len(deleted.Items) != 0 || !deleted.HasMore || deleted.NextCursor == a.NextCursor {
+		t.Fatalf("deleted row should still consume a position: %+v", deleted)
+	}
+	last := page("A", "", deleted.NextCursor, http.StatusOK)
+	if len(last.Items) != 1 || last.Items[0].VideoID != 3 || last.HasMore || last.NextCursor != "" {
+		t.Fatalf("unexpected last page: %+v", last)
+	}
+	refreshed := page("A", "", "", http.StatusOK)
+	if len(refreshed.Items) != 1 || refreshed.Items[0].VideoID != 3 || refreshed.NextCursor == a.NextCursor {
+		t.Fatalf("refresh did not reset position and version: %+v", refreshed)
+	}
+	page("A", "", a.NextCursor, http.StatusGone)
+	page("B", "", b.NextCursor, http.StatusOK)
+	cache.SetHotWindowItems(nil)
+	empty := page("A", "", "", http.StatusOK)
+	if empty.HasMore || empty.NextCursor != "" || len(empty.Items) != 0 {
+		t.Fatalf("empty ranking: %+v", empty)
+	}
+	page("A", "", refreshed.NextCursor, http.StatusGone)
+}
+
+func TestHotSnapshotCursorValidation(t *testing.T) {
+	cache := newMemoryFeedCache()
+	router := newFeedRouterWithService(applicationfeed.New(newMemoryFeedRepo(nil), applicationfeed.WithFeedCache(cache)))
+	for _, raw := range []string{
+		`{"window_end":"2026-01-01T00:00:00Z","offset":1}`,
+		`{"published_at":"2026-01-01T00:00:00Z","video_id":1}`,
+		`{"snapshot_id":"invalid","offset":1}`,
+		`{"snapshot_id":"0123456789abcdef0123456789abcdef","offset":-1}`,
+		`{"snapshot_id":"0123456789abcdef0123456789abcdef","offset":0}`,
+		`{"snapshot_id":"0123456789abcdef0123456789abcdef","offset":100}`,
+	} {
+		cursor := base64.RawURLEncoding.EncodeToString([]byte(raw))
+		resp := performJSONRequest(router, http.MethodGet, "/api/feed-items?scene=hot&cursor="+cursor, "", "")
+		requireStatus(t, resp, http.StatusBadRequest)
 	}
 }
 

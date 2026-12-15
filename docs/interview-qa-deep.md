@@ -100,13 +100,13 @@ Timeline 的游标编码为 `base64(published_at, video_id)`。下一页查询�
 
 **Q5: Hot Feed 的 60 分钟滑动窗口是怎么实现的？**
 
-答：使用 Redis ZSET 的分钟桶（minute bucket）方案：
+热度统计用 ZSET，已经排好的视频 ID 用 List。这样用户往下刷时，新互动只会影响下一轮的排名。
 
-1. **写入**：每次互动（点赞/收藏/评论）时 `ZINCRBY feed:hot:minute:v1:{yyyyMMddHHmm} videoID scoreDelta`。分数增量：点赞 +3，收藏 +4，评论 +5（取消时减去对应分数）。
-2. **读取**：`ZUNIONSTORE feed:hot:window:v1:{windowEndUnix}` 合并最近 60 个分钟桶，移除分数 ≤ 0 的条目。
-3. **分页**：在合并后的窗口 ZSET 上按 `hot_score DESC, video_id DESC` 做 offset 分页（因为窗口每次重建，游标不适用）。
+1. **写入**　点赞加 3 分、收藏加 4 分、评论加 5 分，撤销时扣除对应分数。用 `ZINCRBY key delta videoID` 更新分钟桶，当前窗口已生成且涵盖该分钟时同步加分。
+2. **首屏**　`ZUNIONSTORE` 合并最近 60 个分钟桶，同一窗口可复用。按总分和视频 ID 倒序取正分 Top 100。Lua 把这些 ID 和新版本号写入账号或游客设备对应的快照。
+3. **续页**　游标携带 `snapshot_id` 和 `offset`。在同一段 Lua 中校验版本并执行 `LRANGE`，防止并发刷新使旧游标读到新榜。刷新或看完最后一条后继续下滑，会从新榜第一条开始。
 
-TTL 策略：分钟桶 2 小时（防止窗口滑动时历史桶丢失），合并窗口 2 分钟（短期缓存避免重复 ZUNIONSTORE 开销）。
+分钟桶保留 2 小时，聚合窗口缓存 2 分钟，个人快照空闲 30 分钟后过期。快照失效返回 410，客户端可以播完已加载的视频再拉新榜。内存开销随活跃身份数量增长，每份 List 最多 100 个 ID。
 
 ### 追问
 

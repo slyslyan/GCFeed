@@ -30,19 +30,11 @@ func (h *Handler) ListFeedItems(c *gin.Context) {
 		return
 	}
 
-	viewerID, _ := viewerIDFromContext(c)
-	result, err := h.service.GetFeed(c.Request.Context(), applicationfeed.FeedRequest{
-		Scene:    domainfeed.Scene(c.Query("scene")),
-		Cursor:   c.Query("cursor"),
-		Limit:    limit,
-		ViewerID: viewerID,
+	h.list(c, applicationfeed.FeedRequest{
+		Scene:  domainfeed.Scene(c.Query("scene")),
+		Cursor: c.Query("cursor"),
+		Limit:  limit,
 	})
-	if err != nil {
-		writeFeedError(c, err)
-		return
-	}
-
-	c.JSON(http.StatusOK, feedItemsResponseFromResult(result))
 }
 
 // Query 通过请求体接收复杂 Feed 查询参数，适合推荐上下文逐步扩展。
@@ -59,14 +51,26 @@ func (h *Handler) Query(c *gin.Context) {
 		return
 	}
 
-	viewerID, _ := viewerIDFromContext(c)
-	result, err := h.service.GetFeed(c.Request.Context(), applicationfeed.FeedRequest{
+	h.list(c, applicationfeed.FeedRequest{
 		Scene:         domainfeed.Scene(req.Scene),
 		Cursor:        req.Cursor,
 		Limit:         limit,
-		ViewerID:      viewerID,
 		ClientContext: req.ClientContext,
 	})
+}
+
+func (h *Handler) list(c *gin.Context, req applicationfeed.FeedRequest) {
+	req.ViewerID, _ = viewerIDFromContext(c)
+	if domainfeed.NormalizeScene(req.Scene) == domainfeed.SceneHot {
+		c.Header("Cache-Control", "private, no-store")
+		// 可选鉴权会放行过期令牌。让客户端先续签，避免按游客身份读取账号快照。
+		if req.ViewerID == 0 && strings.TrimSpace(c.GetHeader("Authorization")) != "" {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid access token"})
+			return
+		}
+		req.DeviceID = c.GetHeader("X-Device-ID")
+	}
+	result, err := h.service.GetFeed(c.Request.Context(), req)
 	if err != nil {
 		writeFeedError(c, err)
 		return
@@ -153,6 +157,10 @@ func writeFeedError(c *gin.Context, err error) {
 		return
 	}
 
+	if errors.Is(err, domainfeed.ErrHotSnapshotExpired) {
+		c.JSON(http.StatusGone, gin.H{"error": err.Error()})
+		return
+	}
 	if errors.Is(err, domainfeed.ErrViewerRequired) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
