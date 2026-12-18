@@ -39,12 +39,14 @@ type HotScoreRecorder interface {
 
 // StatCache 同步 Feed 展示所需的视频互动计数缓存。
 type StatCache interface {
-	SetVideoStat(ctx context.Context, stat *domaininteraction.VideoStat) error
+	SetCommentCount(ctx context.Context, videoID int64, count int) error
 }
 
 type Option func(*Service)
 
 type ActionStateResult struct {
+	// Version 为 0 表示无需投递，否则携带对应目标状态的业务版本。
+	Version        int64
 	VideoID        int64
 	ActionType     string
 	Active         bool
@@ -56,7 +58,14 @@ type ActionStateResult struct {
 
 // ActionStateStore 保存点赞收藏的快速状态和计数。
 type ActionStateStore interface {
-	SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*ActionStateResult, error)
+	SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, snapshot *domaininteraction.ActionSnapshot) (*ActionStateResult, error)
+	MarkActionPublished(ctx context.Context, event *ActionChangedEvent) error
+	ActionCacheCleaner
+}
+
+// ActionCacheCleaner 只清除已结束的版本，保留同一用户更新的意图。
+type ActionCacheCleaner interface {
+	ClearAction(ctx context.Context, event *ActionChangedEvent) error
 }
 
 // ActionEventPublisher 投递点赞收藏变更事件。
@@ -75,6 +84,7 @@ type ActorMessageWriter interface {
 }
 
 type ActionChangedEvent struct {
+	Version        int64     `json:"version"`
 	EventID        string    `json:"event_id"`
 	UserID         int64     `json:"user_id"`
 	VideoID        int64     `json:"video_id"`
@@ -291,76 +301,88 @@ func (s *Service) setAction(ctx context.Context, userID int64, videoID int64, ac
 	if err != nil {
 		return nil, err
 	}
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	snapshot, err := s.repo.GetActionSnapshot(ctx, userID, videoID, actionType)
+	if err != nil {
+		if errors.Is(err, domaininteraction.ErrVideoNotFound) {
+			return nil, domaininteraction.ErrVideoNotFound
+		}
+		return nil, ErrUpdateInteractionFailed
+	}
 	if s.actionStateStore != nil && s.actionPublisher != nil {
-		return s.setActionAsync(ctx, userID, videoID, actionType, active, idempotencyKey)
+		state, err := s.actionStateStore.SetActionState(ctx, userID, videoID, actionType, active, idempotencyKey, snapshot)
+		if err == nil {
+			return s.publishAction(ctx, userID, state)
+		}
 	}
 
-	return s.setActionSync(ctx, userID, videoID, actionType, active, idempotencyKey)
-}
-
-func (s *Service) setActionAsync(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*ActionResult, error) {
-	initialStat, err := s.repo.GetVideoStat(ctx, videoID)
+	// Redis 未启用或状态更新失败，仍使用同一版本规则同步写库。
+	if idempotencyKey != "" && snapshot.IdempotencyKey == idempotencyKey {
+		active = snapshot.Status == domaininteraction.ActionStatusActive
+	}
+	action, count, delta, err := s.repo.SetAction(ctx, userID, videoID, actionType, active, idempotencyKey, snapshot.NextVersion)
 	if err != nil {
-		if errors.Is(err, domaininteraction.ErrVideoNotFound) {
-			return nil, domaininteraction.ErrVideoNotFound
-		}
-		return nil, ErrUpdateInteractionFailed
+		return nil, actionWriteError(err)
 	}
-
-	state, err := s.actionStateStore.SetActionState(ctx, userID, videoID, actionType, active, idempotencyKey, initialStat)
-	if err != nil {
-		return s.setActionSync(ctx, userID, videoID, actionType, active, idempotencyKey)
+	if s.actionStateStore != nil {
+		_ = s.actionStateStore.ClearAction(ctx, &ActionChangedEvent{UserID: userID, VideoID: videoID, ActionType: actionType, Version: action.Version})
 	}
-
-	if state.Delta != 0 {
-		event := NewActionChangedEvent(userID, videoID, actionType, active, idempotencyKey)
-		if err := s.actionPublisher.PublishActionChanged(ctx, event); err != nil {
-			return s.setActionSync(ctx, userID, videoID, actionType, active, idempotencyKey)
-		}
-		s.recordActionHotScore(ctx, state.VideoID, state.ActionType, state.Delta)
-		if state.ActionType == domaininteraction.ActionTypeLike && state.Active && state.Delta > 0 {
-			s.notifyLike(ctx, &domaininteraction.Action{
-				UserID:     userID,
-				VideoID:    state.VideoID,
-				ActionType: state.ActionType,
-				Status:     domaininteraction.ActionStatusActive,
-			})
-		}
-	}
-
-	return &ActionResult{
-		VideoID:       state.VideoID,
-		ActionType:    state.ActionType,
-		Active:        state.Active,
-		LikeCount:     state.LikeCount,
-		FavoriteCount: state.FavoriteCount,
-	}, nil
-}
-
-func (s *Service) setActionSync(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*ActionResult, error) {
-	action, count, delta, err := s.repo.SetAction(ctx, userID, videoID, actionType, active, idempotencyKey)
-	if err != nil {
-		if errors.Is(err, domaininteraction.ErrVideoNotFound) {
-			return nil, domaininteraction.ErrVideoNotFound
-		}
-		return nil, ErrUpdateInteractionFailed
-	}
-
-	result := &ActionResult{
-		VideoID:    action.VideoID,
-		ActionType: action.ActionType,
-		Active:     action.Active(),
-	}
-	if action.ActionType == domaininteraction.ActionTypeLike {
+	result := &ActionResult{VideoID: videoID, ActionType: actionType, Active: action.Active(), LikeCount: snapshot.LikeCount, FavoriteCount: snapshot.FavoriteCount}
+	if actionType == domaininteraction.ActionTypeLike {
 		result.LikeCount = count
 	} else {
 		result.FavoriteCount = count
 	}
-	s.recordActionHotScore(ctx, action.VideoID, action.ActionType, delta)
-	if action.ActionType == domaininteraction.ActionTypeLike && action.Active() && delta > 0 {
-		s.notifyLike(ctx, action)
-	}
+	s.recordActionChange(ctx, userID, result, delta)
 	return result, nil
+}
+
+func (s *Service) publishAction(ctx context.Context, userID int64, state *ActionStateResult) (*ActionResult, error) {
+	result := &ActionResult{VideoID: state.VideoID, ActionType: state.ActionType, Active: state.Active, LikeCount: state.LikeCount, FavoriteCount: state.FavoriteCount}
+	if state.Version == 0 {
+		return result, nil
+	}
+	event := NewActionChangedEvent(userID, state.VideoID, state.ActionType, state.Active, state.IdempotencyKey)
+	event.Version = state.Version
+	if err := s.actionPublisher.PublishActionChanged(ctx, event); err != nil {
+		// 发布超时也可能已入队，不能生成新版本或用客户端原始参数覆盖 Lua 判定的状态。
+		action, count, _, writeErr := s.repo.SetAction(ctx, userID, state.VideoID, state.ActionType, state.Active, state.IdempotencyKey, state.Version)
+		_ = s.actionStateStore.ClearAction(ctx, event)
+		if writeErr != nil {
+			return nil, actionWriteError(writeErr)
+		}
+		result.Active = action.Active()
+		if state.ActionType == domaininteraction.ActionTypeLike {
+			result.LikeCount = count
+		} else {
+			result.FavoriteCount = count
+		}
+		// 等待确认期间可能已有更新的请求落库，旧请求不能再触发热度和通知。
+		if action.Version > state.Version || result.Active != state.Active {
+			return result, nil
+		}
+	} else {
+		_ = s.actionStateStore.MarkActionPublished(ctx, event)
+	}
+	s.recordActionChange(ctx, userID, result, state.Delta)
+	return result, nil
+}
+
+func actionWriteError(err error) error {
+	if errors.Is(err, domaininteraction.ErrVideoNotFound) {
+		return domaininteraction.ErrVideoNotFound
+	}
+	return ErrUpdateInteractionFailed
+}
+
+func (s *Service) recordActionChange(ctx context.Context, userID int64, result *ActionResult, delta int) {
+	if delta == 0 {
+		return
+	}
+	s.recordActionHotScore(ctx, result.VideoID, result.ActionType, delta)
+	if result.ActionType == domaininteraction.ActionTypeLike && result.Active && delta > 0 {
+		s.notifyLike(ctx, &domaininteraction.Action{UserID: userID, VideoID: result.VideoID, ActionType: result.ActionType, Status: domaininteraction.ActionStatusActive})
+	}
 }
 
 func (s *Service) recordActionHotScore(ctx context.Context, videoID int64, actionType string, delta int) {
@@ -375,12 +397,7 @@ func (s *Service) syncCommentCount(ctx context.Context, videoID int64, commentCo
 	if s.statCache == nil || videoID <= 0 {
 		return
 	}
-	stat, err := s.repo.GetVideoStat(ctx, videoID)
-	if err != nil {
-		stat = &domaininteraction.VideoStat{VideoID: videoID}
-	}
-	stat.CommentCount = commentCount
-	_ = s.statCache.SetVideoStat(ctx, stat)
+	_ = s.statCache.SetCommentCount(ctx, videoID, commentCount)
 }
 
 func recordActionHotScore(ctx context.Context, recorder HotScoreRecorder, videoID int64, actionType string, delta int) {

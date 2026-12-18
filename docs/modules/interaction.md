@@ -128,20 +128,20 @@ apps/api/internal/interfaces/http/interaction/
 
 ### 3.3 异步落库
 
-点赞和收藏启用 Redis 快速状态后，接口先校验视频状态和幂等键，再写入 Redis 行为状态与实时计数，随后投递 `ActionChangedEvent` 到 RabbitMQ。Worker 消费事件并调用仓储写入 MySQL 行为表和 `video_stat`，消费端依赖 `user_id + video_id + action_type` 与幂等键保持重复消息安全。
+接口通过一条 SQL 校验视频并读取该用户的互动状态、已提交版本和计数。Redis Lua 优先使用较新的在途状态，只有有效状态切换才改变计数。RabbitMQ 收到持久化消息并确认后，接口无需等待 Worker 的写事务。Redis 不可用或发布确认失败时，同步写 MySQL。数据库读写失败时返回错误。
 
-**消息顺序问题**: 单消费者 FIFO 正常有序，但消息处理失败 Nack 重入队时可能乱序。例如点赞后立即取消，取消消息先到 → 创建 canceled 记录，点赞消息后到 → 改为 active、delta=+1，DB 计数永久错 1。Worker 消费前根据 `OccurredAt` 时间戳比对 DB 记录 `updated_at`，仅在事件时间晚于记录时间时放行，否则丢弃。查询失败时降级放行，由 `SetAction` 行锁和幂等兜底。详见 `application/interaction/worker.go` `HandleActionChanged`。
+每条消息携带目标状态和版本。版本以数据库微秒时间和已提交版本加一的较大值为起点，Lua 遇到更新的在途记录时继续递增。Worker 在同一事务内锁定视频和行为记录，忽略旧版或同版消息，按数据库里实际发生的状态变化更新总数。先到的取消即使不减计数也保存版本，迟到的点赞无法覆盖它。
 
-核心键和队列：
+每个视频只有一个 Hash，包含三项计数和在途的 `like:{uid}`、`favorite:{uid}`。Feed 仅读三个计数字段，当前用户是否点过赞或收藏取自 MySQL。事务提交后清除不晚于本次操作的临时字段，全部操作完成后删除计数缓存。缓存固定 15 秒过期，读取缺失时回源 MySQL。队列积压可能超过缓存有效期，短期内按钮和总数可能不同。
 
-| 类型 | 名称 |
+| 对象 | 默认名称 |
 | --- | --- |
-| 用户行为状态 | `interaction:action:v1:{user_id}:{video_id}:{action}` |
-| 实时计数 Hash | `video:stat:counter:v1:{video_id}` |
-| Feed 计数 JSON | `video:stat:v1:{video_id}` |
+| 视频互动 Hash | `video:stat:v2:{video_id}` |
 | Exchange | `gcfeed.interaction` |
-| Queue | `gcfeed.interaction.action_changed` |
-| Routing key | `interaction.action_changed` |
+| Queue | `gcfeed.interaction.action_changed.v2` |
+| Routing key | `interaction.action_changed.v2` |
+
+滚动发布先更新 API，再更新 Worker。新队列暂存带版本的消息，新 Worker 同时消费旧队列，对无版本的旧消息使用事件时间兼容。
 
 ### 3.4 发表评论
 
@@ -264,6 +264,7 @@ apps/api/internal/interfaces/http/interaction/
 | `video_id` | BIGINT | NOT NULL | 视频ID |
 | `action_type` | VARCHAR(16) | NOT NULL | `LIKE` / `FAVORITE` |
 | `status` | TINYINT | NOT NULL, DEFAULT 1 | 1有效/2取消 |
+| `action_version` | BIGINT | NOT NULL, DEFAULT 0 | 最近一次落库的业务版本 |
 | `idempotency_key` | VARCHAR(128) | NULLABLE | 最近一次写入幂等键 |
 | `created_at` | DATETIME | NOT NULL | 创建时间 |
 | `updated_at` | DATETIME | NOT NULL | 更新时间 |
@@ -330,7 +331,7 @@ apps/api/internal/interfaces/http/interaction/
 
 1. 校验登录用户和 `video_id`。
 2. 查询视频，视频状态为 `Published` 时允许互动。
-3. 按 `user_id + video_id + action_type` 查询行为记录。
+3. 按 `user_id + video_id + action_type` 加锁查询行为记录，忽略不高于已提交版本的消息。
 4. `PUT` 请求将行为记录更新为 `status = 1`，首次生效时对应计数字段加 1。
 5. `DELETE` 请求将行为记录更新为 `status = 2`，首次取消时对应计数字段减 1。
 6. 记录缺失且收到 `DELETE` 请求时创建 `status = 2` 记录，计数保持稳定。
@@ -379,7 +380,7 @@ apps/api/internal/interfaces/http/interaction/
 
 ## 7. 幂等设计
 
-写接口读取请求头 `Idempotency-Key`。同一用户、同一接口、同一幂等键命中时返回首次执行结果。
+写接口读取请求头 `Idempotency-Key`。点赞和收藏各自只记录最近的请求键，重试复用原键，新的操作应换键。
 
 当前实现建议：
 

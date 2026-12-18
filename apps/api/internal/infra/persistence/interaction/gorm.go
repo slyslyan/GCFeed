@@ -42,25 +42,25 @@ func New(db *gorm.DB) *Repository {
 	return &Repository{db: db}
 }
 
-// GetVideoStat 读取公开视频当前互动计数。
-func (r *Repository) GetVideoStat(ctx context.Context, videoID int64) (*domaininteraction.VideoStat, error) {
-	var stat infravideo.VideoStatModel
+// GetActionSnapshot 使用同一个 MySQL 语句快照。用数据库微秒时间给版本打底，
+// 避免缓存重建后从 1 开始，也不依赖多台 API 机器的本地时间。
+func (r *Repository) GetActionSnapshot(ctx context.Context, userID, videoID int64, actionType string) (*domaininteraction.ActionSnapshot, error) {
+	var snapshot domaininteraction.ActionSnapshot
 	err := r.db.WithContext(ctx).
 		Table("video_stat AS vs").
-		Select("vs.video_id, vs.like_count, vs.comment_count, vs.favorite_count, vs.created_at, vs.updated_at").
+		Select(`vs.video_id, vs.like_count, vs.comment_count, vs.favorite_count,
+            COALESCE(a.status, 0) AS status, COALESCE(a.idempotency_key, '') AS idempotency_key,
+            COALESCE(a.action_version, 0) AS version,
+            GREATEST(CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) * 1000000 AS UNSIGNED),
+                     COALESCE(a.action_version, 0) + 1) AS next_version`).
 		Joins("JOIN video AS v ON v.id = vs.video_id").
+		Joins("LEFT JOIN interaction_action AS a ON a.video_id = vs.video_id AND a.user_id = ? AND a.action_type = ?", userID, actionType).
 		Where("vs.video_id = ? AND v.status = ?", videoID, domainvideo.StatusPublished).
-		Take(&stat).
-		Error
+		Take(&snapshot).Error
 	if err != nil {
 		return nil, mapVideoError(err)
 	}
-	return &domaininteraction.VideoStat{
-		VideoID:       stat.VideoID,
-		LikeCount:     stat.LikeCount,
-		CommentCount:  stat.CommentCount,
-		FavoriteCount: stat.FavoriteCount,
-	}, nil
+	return &snapshot, nil
 }
 
 // GetVideoAuthorID 读取公开视频作者 ID，用于互动消息通知。
@@ -96,7 +96,7 @@ func (r *Repository) GetUserProfile(ctx context.Context, userID int64) (*domaini
 }
 
 // SetAction 写入点赞或收藏状态，并在同一事务内维护视频统计计数。
-func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*domaininteraction.Action, int, int, error) {
+func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, version int64) (*domaininteraction.Action, int, int, error) {
 	actionType, err := domaininteraction.NormalizeActionType(actionType)
 	if err != nil {
 		return nil, 0, 0, err
@@ -121,51 +121,30 @@ func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64,
 			return findErr
 		}
 
+		// 比较和落库都在行锁内。取消事件即使没有计数变化，也要留下版本挡住迟到的点赞。
+		if version <= action.Version {
+			var err error
+			count, err = currentActionCount(tx, videoID, actionType)
+			return err
+		}
+
+		if idempotencyKey != "" && idempotencyKey == idempotencyKeyValue(action.IdempotencyKey) {
+			active = action.Status == domaininteraction.ActionStatusActive
+		}
 		delta := 0
-		nextStatus := actionStatusFromActive(active)
-		if errors.Is(findErr, gorm.ErrRecordNotFound) {
-			// 首次 DELETE 会创建取消态记录，保证后续 PUT/DELETE 都有稳定幂等基准。
-			action = ActionModel{
-				UserID:         userID,
-				VideoID:        videoID,
-				ActionType:     actionType,
-				Status:         nextStatus,
-				IdempotencyKey: idempotencyKeyPtr(idempotencyKey),
-			}
-			if err := tx.Create(&action).Error; err != nil {
-				return err
-			}
+		if (action.Status == domaininteraction.ActionStatusActive) != active {
 			if active {
 				delta = 1
+			} else {
+				delta = -1
 			}
-		} else {
-			// 同一幂等键直接返回当前计数，避免客户端重试重复变更统计。
-			if idempotencyKey != "" && idempotencyKeyValue(action.IdempotencyKey) == idempotencyKey {
-				currentCount, err := currentActionCount(tx, videoID, actionType)
-				if err != nil {
-					return err
-				}
-				count = currentCount
-				return nil
-			}
-
-			// 只有状态真正变化时才更新 video_stat，重复 PUT 或 DELETE 保持计数稳定。
-			previousStatus := action.Status
-			previousIdempotencyKey := idempotencyKeyValue(action.IdempotencyKey)
-			if action.Status != nextStatus {
-				if active {
-					delta = 1
-				} else {
-					delta = -1
-				}
-			}
-			action.Status = nextStatus
-			action.IdempotencyKey = idempotencyKeyPtr(idempotencyKey)
-			if previousStatus != nextStatus || previousIdempotencyKey != idempotencyKey {
-				if err := tx.Save(&action).Error; err != nil {
-					return err
-				}
-			}
+		}
+		action.UserID, action.VideoID, action.ActionType = userID, videoID, actionType
+		action.Status = actionStatusFromActive(active)
+		action.IdempotencyKey = idempotencyKeyPtr(idempotencyKey)
+		action.Version = version
+		if err := tx.Save(&action).Error; err != nil {
+			return err
 		}
 
 		if delta == 0 {
@@ -182,27 +161,10 @@ func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64,
 		return err
 	})
 	if err != nil {
-		return nil, 0, 0, mapVideoError(err)
+		// 只有锁定视频失败才代表视频不可互动。统计行缺失等故障必须让 Worker 重试。
+		return nil, 0, 0, err
 	}
 	return restoreAction(action), count, statDelta, nil
-}
-
-// GetLastActionUpdateTime 读取用户对某视频某行为类型的最后更新时间。
-// 记录不存在时返回零值，不会阻塞事件处理（零值 < 任何 OccurredAt，放行）。
-func (r *Repository) GetLastActionUpdateTime(ctx context.Context, userID int64, videoID int64, actionType string) (time.Time, error) {
-	var model ActionModel
-	err := r.db.WithContext(ctx).
-		Select("updated_at").
-		Where("user_id = ? AND video_id = ? AND action_type = ?", userID, videoID, actionType).
-		Take(&model).
-		Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return time.Time{}, nil
-		}
-		return time.Time{}, err
-	}
-	return model.UpdatedAt, nil
 }
 
 // actionStatusFromActive 将接口目标状态转换为数据库状态枚举。
@@ -448,7 +410,7 @@ func currentActionCount(tx *gorm.DB, videoID int64, actionType string) (int, err
 func updateVideoStatCounter(tx *gorm.DB, videoID int64, field string, delta int) (int, error) {
 	var stat infravideo.VideoStatModel
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("video_id = ?", videoID).Take(&stat).Error; err != nil {
-		return 0, mapVideoError(err)
+		return 0, err
 	}
 
 	switch field {
@@ -471,7 +433,7 @@ func updateVideoStatCounter(tx *gorm.DB, videoID int64, field string, delta int)
 func currentVideoStatCounter(tx *gorm.DB, videoID int64, field string) (int, error) {
 	var stat infravideo.VideoStatModel
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("video_id = ?", videoID).Take(&stat).Error; err != nil {
-		return 0, mapVideoError(err)
+		return 0, err
 	}
 	return statCounter(stat, field), nil
 }
@@ -500,7 +462,7 @@ func clampCount(value int) int {
 
 // restoreAction 把数据库互动行为转换为领域对象。
 func restoreAction(model ActionModel) *domaininteraction.Action {
-	return domaininteraction.RestoreAction(
+	action := domaininteraction.RestoreAction(
 		model.ID,
 		model.UserID,
 		model.VideoID,
@@ -510,6 +472,8 @@ func restoreAction(model ActionModel) *domaininteraction.Action {
 		model.CreatedAt,
 		model.UpdatedAt,
 	)
+	action.Version = model.Version
+	return action
 }
 
 // restoreComment 把评论联表查询结果转换为领域对象。

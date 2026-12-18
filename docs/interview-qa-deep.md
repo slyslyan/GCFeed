@@ -153,63 +153,39 @@ Timeline 的游标编码为 `base64(published_at, video_id)`。下一页查询�
 
 ### 核心叙事
 
-> 点赞、收藏等高频互动操作先写入 Redis 缓存，通过 RabbitMQ 异步持久化落库，缩短接口响应耗时，削峰填谷。
+> 通过 Redis Lua 原子更新点赞、收藏的临时状态与计数，用 RabbitMQ 异步提交目标状态，Worker 按业务版本在 MySQL 事务中落库。
 
 ### 基础问题
 
-**Q1: 互动写入的完整链路是什么？**
+**Q1. 请求还会访问 MySQL 吗？**
 
-答：
+会。先读视频、该用户当前行为和总数，缓存丢失时也能正确取消。正常路径等待 RabbitMQ 的发布确认，行为和总数的写事务由 Worker 执行。通知等附加逻辑也可能访问数据库。
 
-```
-HTTP Handler（~2ms）
-  → Interaction Service.SetAction
-  → Redis Lua 脚本（EVAL）: 更新 action state + shard counter（~1ms）
-  → RabbitMQ Publish ActionChangedEvent
-  → 返回 200（总耗时 < 5ms）
-  
-  ... 异步 ...
+**Q2. Lua 保证什么？**
 
-  → Worker consume ActionChangedEvent
-  → MySQL INSERT/UPDATE interaction_action
-  → MySQL UPDATE video_stat
-  → Worker ACK
-```
+对同一视频的 Hash 原子执行状态判断和计数更新。两次点赞只有第一次从未赞变成已赞，总数只加一次。脚本执行完成不代表消息已发出或事务已提交。
 
-同步路径只到 Redis + RabbitMQ，HTTP 响应在毫秒级返回。MySQL 落库完全异步，与用户请求解耦。
+**Q3. 为什么只用一个 Hash？**
 
-**Q2: Redis 怎么保证并发点赞/取消的原子性？**
+每条视频保存三个总数和少量在途字段。读 Feed 时按字段读取即可，避免分片聚合和多个键先后过期。高热视频仍可能形成单键瓶颈。
 
-答：使用 Lua 脚本（一次 `EVAL`）把"读状态 → 算 delta → 写状态与计数"三步在 Redis 内部原子执行——脚本执行期间没有其他命令插入，天然没有竞态窗口，一次往返、无需重试。`EVALSHA` 缓存脚本体，重复请求只多一次哈希计算。
+**Q4. 幂等键和版本号分别解决什么？**
 
-演进史（被追问要讲）：之前是 `WATCH + TxPipelined` 乐观锁——`WATCH` 监视 action key，`MULTI` 里重写状态 + `HINCRBY` 分片计数；WATCH 期间 key 被改 → `EXEC` 失败 → go-redis 自动重试整个回调（重读、重算、重提交）。乐观锁假设冲突概率低（同一用户对同一视频的并发操作极少），冲突时重试即可，但重试 = 额外 2-3 次往返。换成 Lua 后没有重试路径。
+幂等键识别最近一次请求重试。版本决定同一用户、同一视频、同一行为的先后次序，Worker 锁住记录后再比较版本。统计增减根据库中实际状态变化决定。
 
-Lua 的缺点（必须主动说）：脚本内所有 key 必须落在同一哈希槽，Redis Cluster 下 CROSSSLOT 不可用——单机 Redis 成立，集群化要重新设计 key 布局；脚本执行期间阻塞 Redis 主线程，必须保持轻量；脚本写在 Go 字符串里调试难，靠真 Redis gated 集成测试兜底。
+**Q5. 先消费了取消，再消费点赞会怎样？**
 
-**Q3: 计数为什么用 16 个 shard？**
-
-答：Redis 的 `INCR` 是原子的单 key 操作，但热点视频的计数会被大量并发请求命中同一个 key——即 Redis 热 key 问题。16 shard 方案：`video:stat:counter:v1:{videoID}:shard:{userID % 16}`，将写入分散到 16 个 key 上。
-
-读取时聚合所有 shard：`sum(shard_{00..15}) + base_count`。base_count 是 MySQL 落库后的持久化计数（TTL 24 小时），shard 是增量计数。两个值叠加得到"最终一致"的计数——可能短暂偏差，但 TTL 过期后自动修正。
-
-**Q4: 幂等是怎么保证的？用户重复点赞不会计两次？**
-
-答：多层幂等保护：
-
-- **Redis 层**：Lua 脚本内状态检查——如果当前已是 LIKE 状态，再次 LIKE delta=0 直接返回成功（幂等）。
-- **MySQL 层**：`interaction_action` 表有唯一约束 `uk_user_video_type (user_id, video_id, action_type)`，同一操作重复 INSERT 会触发唯一键冲突。
-- **业务层**：所有写接口支持 `Idempotency-Key` 头（最长 128 字符），Worker 消费时检查 `user_id + idempotency_key` 是否已存在，重复事件直接 ACK 丢弃。
-
+即使此前没有点赞记录，取消也写入取消态和较新版本，总数不变。迟到的低版本点赞被忽略。
 
 ### 追问
 
-**Q6: RabbitMQ 投递失败怎么办？数据会丢吗？**
+**Q6. RabbitMQ 未确认怎么办？**
 
-答：发布消息时如果 RabbitMQ 不可达，当前设计返回错误给客户端（HTTP 500）。这是一种权衡——宁可让客户端知道操作未完成，也不在后台悄悄丢失数据。Worker 侧：消费使用手动 ACK，只有 MySQL 写入成功后才 ACK。如果 Worker 处理中途崩溃，消息重新入队，另一 Worker 继续处理。MySQL 的唯一约束保证重试不会重复写入。
+同步写入同一版本。确认丢失但消息已送达时，重复消费不会再改一次总数。同步写入也失败则返回错误。进程可能在 Lua 执行后、投递前崩溃，未确认请求需要客户端重试。
 
-**Q7: Redis 计数和 MySQL 最终不一致会有多大偏差？**
+**Q7. 缓存和数据库不一致时相信谁？**
 
-答：Redis shard counter 的 TTL 是短期缓存（热榜窗口 2 小时），MySQL 是持久化事实。偏差窗口最大是 Worker 消费延迟——通常 < 1 秒。极端情况（Worker 积压几分钟）下，Redis 计数会比 MySQL 高（增量已写入 Redis 但未写入 MySQL）。这是"最终一致性"的代价——换取的是 < 5ms 的互动响应延迟。
+以 MySQL 为准。提交后清掉对应的在途字段，最后一项完成后让计数缓存失效。固定 15 秒 TTL 可以清除旧值，但无法缩短队列积压时间。详见[互动模块](modules/interaction.md)。
 
 **Q8: 为什么不用 Kafka 而用 RabbitMQ？**
 
@@ -226,7 +202,7 @@ Lua 的缺点（必须主动说）：脚本内所有 key 必须落在同一哈�
 | topic | routing key 模式匹配（`*` 匹配一个词，`#` 匹配零或多个词） | 按主题分发，最灵活 |
 | headers | 忽略 routing key，按 header 键值对匹配 | 复杂条件路由（很少用） |
 
-项目中互动事件用 **topic** exchange：`interaction.action_changed.{like/comment/favorite}` 的 routing key 让 Worker 可以按互动类型选择性消费。如果未来需要多个独立消费者（一个更新热榜、一个发通知、一个写推荐特征），增加 queue + binding 即可，不需要改 Producer 代码。
+项目使用 **topic** 交换机，点赞和收藏通过 `interaction.action_changed.v2` 投递，消息体中的 `action_type` 区分行为。评论同步写库。
 
 ---
 
@@ -347,7 +323,7 @@ result, err, _ := sg.Do(cacheKey, func() (interface{}, error) {
 
 GCFeed 中的体现：
 
-- **Redis 互动计数（AP → 最终一致性）**：16 shard counter 先写 Redis → 异步落库 MySQL。Redis 和 MySQL 之间可能短暂不一致（Worker 来不及消费），但最终会一致。牺牲了 C（实时一致），换取了 A（< 5ms 响应，Redis 不可用时有 MySQL 回退）。
+- **Redis 互动计数**　Lua 先更新缓存，Worker 事务写入 MySQL，提交后清理缓存。发布失败时走同步写库。
 
 - **粉丝 inbox 推送（CP → 强一致）**：发布视频时必须所有粉丝 inbox 写入成功（或批次写入成功），才返回发布成功。如果有粉丝 inbox 写入失败，依赖事务回滚或补偿。这里不牺牲一致性——用户发布了视频，粉丝必须能看到。
 

@@ -18,6 +18,9 @@ import (
 const defaultInteractionExchange = "gcfeed.interaction"
 const defaultActionChangedQueue = "gcfeed.interaction.action_changed"
 const defaultActionChangedRouting = "interaction.action_changed"
+
+// 部署会先切 API，旧 Worker 无法识别业务版本。新队列允许这段时间内的消息等待新 Worker。
+const actionVersionSuffix = ".v2"
 const defaultVideoExchange = "gcfeed.video"
 const defaultVideoPublishedQueue = "gcfeed.video.published"
 const defaultVideoEmbeddingQueue = "gcfeed.video.embedding"
@@ -47,6 +50,11 @@ func NewRabbitMQ(cfg infraconfig.RabbitMQConfig) (*RabbitMQ, error) {
 	}
 	channel, err := conn.Channel()
 	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err = channel.Confirm(false); err != nil {
+		_ = channel.Close()
 		_ = conn.Close()
 		return nil, err
 	}
@@ -94,10 +102,10 @@ func (r *RabbitMQ) PublishActionChanged(ctx context.Context, event *applicationi
 	if err != nil {
 		return err
 	}
-	return r.publishChannel.PublishWithContext(
+	confirmation, err := r.publishChannel.PublishWithDeferredConfirmWithContext(
 		ctx,
 		r.config.InteractionExchange,
-		r.config.ActionChangedRouting,
+		r.config.ActionChangedRouting+actionVersionSuffix,
 		false,
 		false,
 		amqp.Publishing{
@@ -108,6 +116,22 @@ func (r *RabbitMQ) PublishActionChanged(ctx context.Context, event *applicationi
 			Body:         content,
 		},
 	)
+	if err != nil {
+		return err
+	}
+	if confirmation == nil {
+		return errors.New("action publisher confirms disabled")
+	}
+	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ok, err := confirmation.WaitContext(wait)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("action publication rejected")
+	}
+	return nil
 }
 
 func (r *RabbitMQ) PublishVideoPublished(ctx context.Context, event *applicationvideo.PublishedEvent) error {
@@ -159,9 +183,17 @@ func (r *RabbitMQ) PublishViewEventRecorded(ctx context.Context, event *applicat
 }
 
 func (r *RabbitMQ) ConsumeActionChanged(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
+	// 同时消化升级前留在旧队列里的消息。
+	if err := r.consumeActions(ctx, r.config.ActionChangedQueue, handler); err != nil {
+		return err
+	}
+	return r.consumeActions(ctx, r.config.ActionChangedQueue+actionVersionSuffix, handler)
+}
+
+func (r *RabbitMQ) consumeActions(ctx context.Context, queue string, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
 	deliveries, err := r.consumerChannel.ConsumeWithContext(
 		ctx,
-		r.config.ActionChangedQueue,
+		queue,
 		"",
 		false,
 		false,
@@ -286,24 +318,14 @@ func (r *RabbitMQ) ensureTopology() error {
 	); err != nil {
 		return err
 	}
-	if _, err := r.publishChannel.QueueDeclare(
-		r.config.ActionChangedQueue,
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if err := r.publishChannel.QueueBind(
-		r.config.ActionChangedQueue,
-		r.config.ActionChangedRouting,
-		r.config.InteractionExchange,
-		false,
-		nil,
-	); err != nil {
-		return err
+	for _, suffix := range []string{"", actionVersionSuffix} {
+		queue := r.config.ActionChangedQueue + suffix
+		if _, err := r.publishChannel.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+			return err
+		}
+		if err := r.publishChannel.QueueBind(queue, r.config.ActionChangedRouting+suffix, r.config.InteractionExchange, false, nil); err != nil {
+			return err
+		}
 	}
 	if err := r.publishChannel.ExchangeDeclare(
 		r.config.VideoExchange,

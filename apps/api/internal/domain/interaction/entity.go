@@ -22,6 +22,7 @@ const (
 
 // Action 表示用户对视频的一类互动状态，例如点赞或收藏。
 type Action struct {
+	Version        int64
 	ID             int64
 	UserID         int64
 	VideoID        int64
@@ -58,6 +59,15 @@ type VideoStat struct {
 	LikeCount     int
 	CommentCount  int
 	FavoriteCount int
+}
+
+// ActionSnapshot 由一条 SQL 取得，冷缓存需要当前用户的状态和视频总数。
+type ActionSnapshot struct {
+	VideoStat
+	Status         int
+	IdempotencyKey string
+	Version        int64
+	NextVersion    int64
 }
 
 // UserProfile 保存互动消息需要展示的用户资料。

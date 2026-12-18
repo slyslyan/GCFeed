@@ -143,10 +143,10 @@ CREATE INDEX idx_video_timeline ON video (status, published_at DESC, id DESC);
 feed:page:v1:{scene}:limit:{limit}:first
 feed:page:v1:{scene}:limit:{limit}:cursor:{cursorHash}
 video:card:v1:{video_id}
-video:stat:v1:{video_id}
+video:stat:v2:{video_id}
 ```
 
-页缓存只保存 `video_id` 和排序字段。Feed Service 读取页后使用 Redis MGET 批量读取 `video:card` 和 `video:stat`，缓存缺失时批量回源 MySQL。页缓存未命中时使用 singleflight 合并同 key 回源请求。
+页缓存只保存 `video_id` 和排序字段。Feed Service 读取页后用 MGET 批量读取卡片，用管道批量执行 HMGET 读取各视频的赞、收藏、评论数，缓存缺失时批量回源 MySQL。页缓存未命中时使用 singleflight 合并同 key 回源请求。
 
 ## 5. Hot 访问优化
 

@@ -125,10 +125,14 @@ func Register(g *gin.Engine, cfg *infraconfig.Config, db *sql.DB) error {
 		} else {
 			videoOptions = append(videoOptions, applicationvideo.WithPublishedEventPublisher(rabbitMQ))
 			exposureOptions = append(exposureOptions, applicationexposure.WithViewEventPublisher(rabbitMQ))
-			if feedCache != nil {
-				interactionOptions = append(interactionOptions, applicationinteraction.WithAsyncActionPipeline(feedCache, rabbitMQ))
-			}
 		}
+	}
+	if feedCache != nil {
+		var publisher applicationinteraction.ActionEventPublisher
+		if rabbitMQ != nil {
+			publisher = rabbitMQ
+		}
+		interactionOptions = append(interactionOptions, applicationinteraction.WithAsyncActionPipeline(feedCache, publisher))
 	}
 	messageWriter := NewMessageWriter(messageService)
 	interactionOptions = append(interactionOptions, applicationinteraction.WithMessageWriter(messageWriter))

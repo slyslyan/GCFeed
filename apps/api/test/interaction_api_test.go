@@ -112,11 +112,10 @@ func newMemoryInteractionStatCache() *memoryInteractionStatCache {
 	return &memoryInteractionStatCache{stats: map[int64]*domaininteraction.VideoStat{}}
 }
 
-func (c *memoryInteractionStatCache) SetVideoStat(ctx context.Context, stat *domaininteraction.VideoStat) error {
+func (c *memoryInteractionStatCache) SetCommentCount(ctx context.Context, videoID int64, count int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cloned := *stat
-	c.stats[stat.VideoID] = &cloned
+	c.stats[videoID] = &domaininteraction.VideoStat{VideoID: videoID, CommentCount: count}
 	return nil
 }
 
@@ -145,21 +144,21 @@ func newMemoryInteractionRepo() *memoryInteractionRepo {
 	}
 }
 
-// GetVideoStat 模拟读取视频当前互动计数。
-func (r *memoryInteractionRepo) GetVideoStat(ctx context.Context, videoID int64) (*domaininteraction.VideoStat, error) {
+func (r *memoryInteractionRepo) GetActionSnapshot(ctx context.Context, userID, videoID int64, actionType string) (*domaininteraction.ActionSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
 	if !r.videoPublished(videoID) {
 		return nil, domaininteraction.ErrVideoNotFound
 	}
 	stat := r.stats[videoID]
-	return &domaininteraction.VideoStat{
-		VideoID:       videoID,
-		LikeCount:     stat.LikeCount,
-		CommentCount:  stat.CommentCount,
-		FavoriteCount: stat.FavoriteCount,
-	}, nil
+	snapshot := &domaininteraction.ActionSnapshot{
+		VideoStat: domaininteraction.VideoStat{VideoID: videoID, LikeCount: stat.LikeCount, CommentCount: stat.CommentCount, FavoriteCount: stat.FavoriteCount},
+	}
+	if a := r.actions[memoryInteractionActionKey(userID, videoID, actionType)]; a != nil {
+		snapshot.Status, snapshot.IdempotencyKey, snapshot.Version = a.Status, a.IdempotencyKey, a.Version
+	}
+	snapshot.NextVersion = max(time.Now().UnixMicro(), snapshot.Version+1)
+	return snapshot, nil
 }
 
 // GetVideoAuthorID 模拟读取公开视频作者。
@@ -186,7 +185,7 @@ func (r *memoryInteractionRepo) GetUserProfile(ctx context.Context, userID int64
 }
 
 // SetAction 模拟点赞/收藏状态变更，并维护对应计数。
-func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*domaininteraction.Action, int, int, error) {
+func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, version int64) (*domaininteraction.Action, int, int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -196,11 +195,13 @@ func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, vid
 
 	key := memoryInteractionActionKey(userID, videoID, actionType)
 	action, exists := r.actions[key]
-	if exists && idempotencyKey != "" && action.IdempotencyKey == strings.TrimSpace(idempotencyKey) {
-		// 幂等键命中时直接返回当前状态和计数，模拟真实仓储重放逻辑。
+	if exists && version <= action.Version {
 		return cloneInteractionAction(action), r.actionCount(videoID, actionType), 0, nil
 	}
 
+	if exists && idempotencyKey != "" && action.IdempotencyKey == strings.TrimSpace(idempotencyKey) {
+		active = action.Active()
+	}
 	nextStatus := domaininteraction.ActionStatusCanceled
 	if active {
 		nextStatus = domaininteraction.ActionStatusActive
@@ -210,6 +211,7 @@ func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, vid
 	if !exists {
 		action = &domaininteraction.Action{
 			ID:             r.nextActionID,
+			Version:        version,
 			UserID:         userID,
 			VideoID:        videoID,
 			ActionType:     actionType,
@@ -236,21 +238,11 @@ func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, vid
 			r.addActionCount(videoID, actionType, -1)
 		}
 	}
+	action.Version = version
 	action.Status = nextStatus
 	action.IdempotencyKey = strings.TrimSpace(idempotencyKey)
 	action.UpdatedAt = time.Now()
 	return cloneInteractionAction(action), r.actionCount(videoID, actionType), delta, nil
-}
-
-func (r *memoryInteractionRepo) GetLastActionUpdateTime(ctx context.Context, userID int64, videoID int64, actionType string) (time.Time, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	key := memoryInteractionActionKey(userID, videoID, actionType)
-	action, exists := r.actions[key]
-	if !exists {
-		return time.Time{}, nil
-	}
-	return action.UpdatedAt, nil
 }
 
 // CreateComment 模拟评论创建，并维护视频评论数和评论幂等索引。
@@ -603,7 +595,7 @@ func TestInteractionAsyncActionPipeline(t *testing.T) {
 		t.Fatalf("unexpected async reverse replay: result=%+v events=%d", replayedUnlike, pipeline.EventCount())
 	}
 
-	worker := applicationinteraction.NewActionWorker(repo, pipeline)
+	worker := applicationinteraction.NewActionWorker(repo, pipeline, pipeline)
 	if err := worker.Start(context.Background()); err != nil {
 		t.Fatalf("start worker: %v", err)
 	}
@@ -803,12 +795,15 @@ func (w *memoryInteractionMessageWriter) Messages() []memoryInteractionMessage {
 	return items
 }
 
-func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*applicationinteraction.ActionStateResult, error) {
+func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.ActionSnapshot) (*applicationinteraction.ActionStateResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	key := memoryInteractionActionKey(userID, videoID, actionType)
 	state := p.states[key]
+	if state == nil && initialStat.Status != 0 {
+		state = &applicationinteraction.ActionStateResult{Active: initialStat.Status == domaininteraction.ActionStatusActive, IdempotencyKey: initialStat.IdempotencyKey, Version: initialStat.Version}
+	}
 	if _, exists := p.stats[videoID]; !exists && initialStat != nil {
 		p.stats[videoID] = memoryInteractionStat{
 			LikeCount:     initialStat.LikeCount,
@@ -851,8 +846,21 @@ func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64,
 		Delta:          delta,
 		IdempotencyKey: strings.TrimSpace(idempotencyKey),
 	}
-	p.states[key] = result
+	if delta != 0 {
+		result.Version = initialStat.NextVersion
+		if state != nil {
+			result.Version = max(result.Version, state.Version+1)
+		}
+		p.states[key] = result
+	}
 	return cloneActionStateResult(result), nil
+}
+
+func (p *memoryActionPipeline) MarkActionPublished(context.Context, *applicationinteraction.ActionChangedEvent) error {
+	return nil
+}
+func (p *memoryActionPipeline) ClearAction(context.Context, *applicationinteraction.ActionChangedEvent) error {
+	return nil
 }
 
 func (p *memoryActionPipeline) PublishActionChanged(ctx context.Context, event *applicationinteraction.ActionChangedEvent) error {

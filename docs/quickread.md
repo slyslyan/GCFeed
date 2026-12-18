@@ -137,7 +137,7 @@ POST /api/feed-queries
 - Timeline 使用 `published_at DESC, id DESC` 排序。
 - Cursor 保存最后一条的排序字段，翻页稳定。
 - Redis 页缓存只保存轻量 Feed 页。
-- 视频卡片和计数通过批量 MGET 获取。
+- 视频卡片通过 MGET 批量获取，计数通过管道批量执行 HMGET 获取。
 - 缓存缺失时批量回源 MySQL。
 
 读 Feed 代码时，重点看 `application/feed/service.go` 里的组装流程，它解释了从 `video_id` 到完整 Feed Item 的全过程。
@@ -193,32 +193,16 @@ DELETE /api/videos/{videoId}/favorite
 ```text
 HTTP Handler
   -> Interaction Service
-  -> Redis 写行为状态和实时计数
-  -> RabbitMQ 投递 ActionChangedEvent
-  -> ActionWorker 消费事件
-  -> MySQL 写 interaction_action 和 video_stat
+  -> MySQL 读视频状态、用户行为、版本和当前计数
+  -> Redis Lua 原子更新视频 Hash 内的在途状态与计数
+  -> RabbitMQ 确认收件后返回，发布失败则同步写库
+  -> Worker 在事务中检查版本，更新 interaction_action 和 video_stat
+  -> 清理对应版本的在途记录，最后一条完成后失效缓存
 ```
 
-关键 Redis key：
+单视频 Hash 为 `video:stat:v2:{video_id}`。默认交换机为 `gcfeed.interaction`，路由键为 `interaction.action_changed.v2`，队列为 `gcfeed.interaction.action_changed.v2`。新 Worker 兼容旧队列。
 
-```text
-interaction:action:v1:{user_id}:{video_id}:{action}
-video:stat:counter:v1:{video_id}
-video:stat:v1:{video_id}
-```
-
-RabbitMQ 配置：
-
-```text
-exchange: gcfeed.interaction
-queue: gcfeed.interaction.action_changed
-routing key: interaction.action_changed
-```
-
-读这条链路时，重点理解两个结果：
-
-- 接口立即返回 Redis 里的最新计数。
-- MySQL 通过 Worker 最终写入。
+MySQL 保存最终状态和计数。Redis 临时计数可能领先或落后，清理失败时由固定 15 秒的缓存有效期兜底。详见[互动模块](modules/interaction.md)。
 
 ### 4.6 CPU 双塔推荐链路
 
