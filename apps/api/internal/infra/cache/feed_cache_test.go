@@ -222,6 +222,71 @@ func TestConcurrentActionLua(t *testing.T) {
 }
 
 // TestHotSnapshotRedis 使用独立空库，避免污染当前分钟的实际热榜。
+func TestHotEventDedupRedis(t *testing.T) {
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set TEST_REDIS_ADDR for Redis tests")
+	}
+	ctx := t.Context()
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: 14})
+	defer client.Close()
+	if n, err := client.DBSize(ctx).Result(); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
+		t.Skip("hot dedup test requires an empty Redis DB 14")
+	}
+	cache := NewFeedCache(client)
+	now := time.Now().UTC().Truncate(time.Minute)
+	at := now.Add(-5 * time.Minute)
+	bucket, member := hotMinuteKey(at), hotRankMember(123)
+	windows := []string{hotWindowKey(now), hotWindowKey(now.Add(time.Minute))}
+	defer client.Del(ctx, bucket, bucket+":events", windows[0], windows[1])
+	// 窗口损坏时不能先写分钟桶，修复后重投只计一次。覆盖测试恰好跨分钟的情况。
+	for _, key := range windows {
+		if err := client.Set(ctx, key, "invalid", time.Minute).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cache.AddHotScore(ctx, 123, 3, at, "like"); err == nil || client.Exists(ctx, bucket).Val() != 0 {
+		t.Fatal("bad window should fail before changing the bucket")
+	}
+	for _, key := range windows {
+		client.Del(ctx, key)
+		if err := client.ZAdd(ctx, key, redis.Z{Member: member}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Go(func() {
+			if err := cache.AddHotScore(ctx, 123, 3, at, "like"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if score, err := client.ZScore(ctx, bucket, member).Result(); err != nil || score != 3 {
+		t.Fatalf("event minute score=%v err=%v", score, err)
+	}
+	if total := client.ZScore(ctx, windows[0], member).Val() + client.ZScore(ctx, windows[1], member).Val(); total != 3 {
+		t.Fatalf("cached window received %v points", total)
+	}
+	if ttl := client.TTL(ctx, bucket+":events").Val(); ttl <= 0 || ttl > hotMinuteBucketTTL {
+		t.Fatalf("invalid dedup TTL: %s", ttl)
+	}
+	for i := 0; i < 2; i++ {
+		if err := cache.AddHotScore(ctx, 123, -3, at, "unlike"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if score, err := client.ZScore(ctx, bucket, member).Result(); err != nil || score != 0 {
+		t.Fatalf("duplicate cancellation: score=%v err=%v", score, err)
+	}
+	if err := cache.AddHotScore(ctx, 123, 3, now.Add(-time.Hour), "expired"); err != nil || client.Exists(ctx, hotMinuteKey(now.Add(-time.Hour))).Val() != 0 {
+		t.Fatal("late event re-entered the ranking")
+	}
+}
+
 func TestHotSnapshotRedis(t *testing.T) {
 	addr := os.Getenv("TEST_REDIS_ADDR")
 	if addr == "" {
@@ -243,7 +308,7 @@ func TestHotSnapshotRedis(t *testing.T) {
 	add := func(id int64, delta int, at time.Time) {
 		t.Helper()
 		keys = append(keys, hotMinuteKey(at))
-		if err := cache.AddHotScore(ctx, id, delta, at); err != nil {
+		if err := cache.AddHotScore(ctx, id, delta, at, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -20,6 +20,8 @@ import (
 const defaultInteractionExchange = "gcfeed.interaction"
 const defaultActionChangedQueue = "gcfeed.interaction.action_changed"
 const defaultActionChangedRouting = "interaction.action_changed"
+const actionHotSuffix = ".hot"
+const actionNotifySuffix = ".notify"
 const defaultVideoExchange = "gcfeed.video"
 const defaultVideoPublishedQueue = "gcfeed.video.published"
 const defaultVideoEmbeddingQueue = "gcfeed.video.embedding"
@@ -97,19 +99,11 @@ func NewRabbitMQ(cfg infraconfig.RabbitMQConfig) (*RabbitMQ, error) {
 }
 
 func (r *RabbitMQ) Close() error {
-	if r == nil {
+	if r == nil || r.conn == nil {
 		return nil
 	}
-	if r.publishChannel != nil {
-		_ = r.publishChannel.Close()
-	}
-	if r.consumerChannel != nil {
-		_ = r.consumerChannel.Close()
-	}
-	if r.conn != nil {
-		return r.conn.Close()
-	}
-	return nil
+	// 连接会一并关闭通道，避免与多个订阅的 Cancel 在同一通道上并发等待响应。
+	return r.conn.Close()
 }
 
 // 对每次发送单独判定退回，避免同一业务事件重试或并发发布时互相误判。
@@ -248,9 +242,21 @@ func requeue(ctx context.Context, delivery amqp.Delivery) {
 }
 
 func (r *RabbitMQ) ConsumeActionChanged(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
+	return r.consumeActionQueue(ctx, r.config.ActionChangedQueue, "mq_action_changed", handler)
+}
+
+func (r *RabbitMQ) ConsumeActionHotScore(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
+	return r.consumeActionQueue(ctx, r.config.ActionChangedQueue+actionHotSuffix, "mq_action_hot", handler)
+}
+
+func (r *RabbitMQ) ConsumeLikeNotification(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
+	return r.consumeActionQueue(ctx, r.config.ActionChangedQueue+actionNotifySuffix, "mq_action_notify", handler)
+}
+
+func (r *RabbitMQ) consumeActionQueue(ctx context.Context, queue, metric string, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
 	deliveries, err := r.consumerChannel.ConsumeWithContext(
 		ctx,
-		r.config.ActionChangedQueue,
+		queue,
 		"",
 		false,
 		false,
@@ -268,16 +274,16 @@ func (r *RabbitMQ) ConsumeActionChanged(ctx context.Context, handler func(contex
 			start := time.Now()
 			var event applicationinteraction.ActionChangedEvent
 			if err := json.Unmarshal(delivery.Body, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_action_changed_decode", time.Since(start), err)
+				inframetrics.ObserveWorkerJob(metric+"_decode", time.Since(start), err)
 				_ = delivery.Nack(false, false)
 				continue
 			}
 			if err := handler(ctx, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_action_changed_consume", time.Since(start), err)
+				inframetrics.ObserveWorkerJob(metric+"_consume", time.Since(start), err)
 				requeue(ctx, delivery)
 				continue
 			}
-			inframetrics.ObserveWorkerJob("mq_action_changed_consume", time.Since(start), nil)
+			inframetrics.ObserveWorkerJob(metric+"_consume", time.Since(start), nil)
 			_ = delivery.Ack(false)
 		}
 	}()
@@ -378,11 +384,15 @@ func (r *RabbitMQ) ensureTopology() error {
 	); err != nil {
 		return err
 	}
-	if _, err := r.publishChannel.QueueDeclare(r.config.ActionChangedQueue, true, false, false, false, nil); err != nil {
-		return err
-	}
-	if err := r.publishChannel.QueueBind(r.config.ActionChangedQueue, r.config.ActionChangedRouting, r.config.InteractionExchange, false, nil); err != nil {
-		return err
+	// 保留已有落库队列。每个订阅独立确认，避免三类消费者竞争同一份消息。
+	for _, suffix := range []string{"", actionHotSuffix, actionNotifySuffix} {
+		queue := r.config.ActionChangedQueue + suffix
+		if _, err := r.publishChannel.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+			return err
+		}
+		if err := r.publishChannel.QueueBind(queue, r.config.ActionChangedRouting, r.config.InteractionExchange, false, nil); err != nil {
+			return err
+		}
 	}
 	if err := r.publishChannel.ExchangeDeclare(
 		r.config.VideoExchange,
@@ -486,7 +496,7 @@ func normalizeRabbitMQConfig(cfg infraconfig.RabbitMQConfig) infraconfig.RabbitM
 	return cfg
 }
 
-// 被动查询只统计等待投递的消息。独立 channel 避免检查失败关闭消费者。
+// 对账只看落库队列的待投递消息。独立 channel 避免检查失败关闭消费者。
 func (r *RabbitMQ) HasReadyActions() (bool, error) {
 	ch, err := r.conn.Channel()
 	if err != nil {

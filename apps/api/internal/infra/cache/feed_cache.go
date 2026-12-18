@@ -367,30 +367,43 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 	return nil, false, nil
 }
 
-// 同一分钟内的刷新复用窗口聚合结果。增量与分钟桶一起更新，避免首次聚合时漏算或重复计分。
+// 同一分钟的事件共用去重集合。消息重投和发布超时后的同步降级使用同一事件 ID。
 var addHotScoreScript = redis.NewScript(`
+if ARGV[4] ~= '' and redis.call('SISMEMBER', KEYS[2], ARGV[4]) == 1 then return 0 end
+-- Lua 出错不会回滚已执行的写入，先检查窗口，避免重试时重复增加分钟桶的分数。
+local window = KEYS[3] and redis.call('TYPE', KEYS[3]).ok
+if window and window ~= 'none' and window ~= 'zset' then
+    return redis.error_reply('invalid hot window type')
+end
 redis.call('ZINCRBY', KEYS[1], ARGV[1], ARGV[2])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
-if KEYS[2] and redis.call('EXISTS', KEYS[2]) == 1 then
-	redis.call('ZINCRBY', KEYS[2], ARGV[1], ARGV[2])
+if window == 'zset' then
+    redis.call('ZINCRBY', KEYS[3], ARGV[1], ARGV[2])
+end
+if ARGV[4] ~= '' then
+    redis.call('SADD', KEYS[2], ARGV[4])
+    redis.call('EXPIRE', KEYS[2], ARGV[3])
 end
 return 1
 `)
 
-// AddHotScore 把一次互动热度写入 1 分钟粒度的热榜桶。
-func (c *FeedCache) AddHotScore(ctx context.Context, videoID int64, scoreDelta int, at time.Time) error {
+// AddHotScore 按发生时间分桶。同步评论不经过 MQ，传空事件 ID。
+func (c *FeedCache) AddHotScore(ctx context.Context, videoID int64, scoreDelta int, at time.Time, eventID string) error {
 	if videoID <= 0 || scoreDelta == 0 {
 		return nil
 	}
 
-	keys := []string{hotMinuteKey(at)}
-	// 跨分钟到达的互动仍可能属于当前窗口。
+	bucket := hotMinuteKey(at)
+	keys := []string{bucket, bucket + ":events"}
 	now := time.Now().UTC().Truncate(time.Minute)
 	age := now.Sub(at.Truncate(time.Minute))
-	if age >= 0 && age < hotWindowMinutes*time.Minute {
+	if age >= hotWindowMinutes*time.Minute {
+		return nil
+	}
+	if age >= 0 {
 		keys = append(keys, hotWindowKey(now))
 	}
-	return addHotScoreScript.Run(ctx, c.client, keys, scoreDelta, hotRankMember(videoID), int(hotMinuteBucketTTL/time.Second)).Err()
+	return addHotScoreScript.Run(ctx, c.client, keys, scoreDelta, hotRankMember(videoID), int(hotMinuteBucketTTL/time.Second), eventID).Err()
 }
 
 // 首屏原子替换列表和版本。窗口保留负分，避免后续加分时丢掉之前的抵扣。

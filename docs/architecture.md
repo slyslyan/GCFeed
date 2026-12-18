@@ -219,13 +219,21 @@ sequenceDiagram
   end
   Note over S,Redis: 缓存完整时第一次 Lua 已完成更新
   alt 状态变化且投递成功
-    S->>MQ: 投递目标状态并等待发布确认
-    MQ-->>S: 确认收件
-    S->>Redis: 记录热榜增量
-    MQ-->>W: 消费行为事件
-    W->>Repo: 检查时间，事务写入行为与计数
+    S->>MQ: 发布一条包含目标状态和变化量的互动事件
+    MQ-->>S: 发布确认
+    S-->>H: 返回 Redis 状态和总数
+    par 落库队列
+      MQ-->>W: 消费目标状态
+      W->>Repo: 检查时间，事务写入行为与计数
+    and 热榜队列
+      MQ-->>W: 消费变化量
+      W->>Redis: 按事件发生分钟去重计分
+    and 通知队列
+      MQ-->>W: 过滤出新增点赞
+      W->>Repo: 排除自赞，幂等写入作者通知
+    end
   else Redis 写入或消息发布失败
-    S->>Repo: 同步 SetAction
+    S->>Repo: 同步 SetAction，发生变化时尝试计分和通知
   else 状态未变化
     S-->>H: 返回现有状态和计数
   end

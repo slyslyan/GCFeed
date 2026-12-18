@@ -110,8 +110,11 @@ MySQL 保存已提交的行为与总数。Feed 按钮读取个人行为，视频
 
 ```text
 API → Redis Lua 检查，缺失或校验过期时回源 MySQL → Lua 更新个人状态与计数
-    → 有变化时向 RabbitMQ 投递目标状态 → 收到确认后处理热榜及点赞通知
-Worker → 检查事件时间 → 同一事务更新 interaction_action 和 video_stat
+    → 有变化时发布一条互动事件 → 等待 RabbitMQ 发布确认后返回
+Worker 分三个队列独立处理，各自确认和重试
+    ├─ 落库 → 检查事件时间 → 同一事务更新 interaction_action 和 video_stat
+    ├─ 热榜 → 按事件 ID 去重，将增量写入事件发生的分钟桶
+    └─ 通知 → 只对非本人的新增点赞写入站内消息
 ```
 
 | 情况 | 处理及限制 |

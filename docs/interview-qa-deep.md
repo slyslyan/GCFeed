@@ -159,7 +159,7 @@ Timeline 的游标编码为 `base64(published_at, video_id)`。下一页查询�
 
 **Q1. 为什么还要读 MySQL？**
 
-缓存完整时一次 Lua 即可更新。个人状态、幂等键或计数缺失，以及 5 分钟的发布校验过期时，一次 SQL 查齐再执行 Lua。首次互动通常仍要读库，新增点赞的通知也可能访问 MySQL。
+缓存完整时一次 Lua 即可更新。个人状态、幂等键或计数缺失，以及 5 分钟的发布校验过期时，一次 SQL 查齐再执行 Lua。首次互动通常仍要读库。异步路径中查询作者和写通知的数据库操作由通知消费者完成。
 
 **Q2. Lua 保证什么？**
 
@@ -202,7 +202,7 @@ Timeline 的游标编码为 `base64(published_at, video_id)`。下一页查询�
 | topic | routing key 模式匹配（`*` 匹配一个词，`#` 匹配零或多个词） | 按主题分发，最灵活 |
 | headers | 忽略 routing key，按 header 键值对匹配 | 复杂条件路由（很少用） |
 
-项目使用 **topic** 交换机，点赞和收藏通过 `interaction.action_changed` 投递，消息体中的 `action_type` 区分行为。评论同步写库。
+项目使用 **topic** 交换机，点赞和收藏通过 `interaction.action_changed` 投递，消息体中的 `action_type` 区分行为。落库、热榜和通知各用一条队列绑定相同路由键，这样三者都能收到事件。若共用一个队列，消费者会竞争同一条消息。评论同步写库。
 
 ---
 

@@ -196,11 +196,13 @@ HTTP Handler
   -> Redis Lua 检查删除标记、个人状态与视频计数
   -> 缓存不全或校验过期时查询 MySQL，再执行 Lua
   -> Lua 在数据齐全时原子更新个人状态和总数
-  -> 有变化时向 RabbitMQ 投递目标状态，确认后由 API 处理热榜和点赞通知
-  -> Worker 检查事件时间，在同一事务中写 interaction_action 和 video_stat
+  -> 有变化时发布一条互动事件，收到 RabbitMQ 确认后返回
+     ├─ 落库队列 → 按目标状态在同一事务中写 interaction_action 和 video_stat
+     ├─ 热榜队列 → 按事件 ID 去重，给操作发生的分钟桶加减分
+     └─ 通知队列 → 排除自赞，仅为新增点赞写作者通知
 ```
 
-每个视频一份计数 Hash，个人状态另存。Redis 写入或投递失败时同步写库。默认交换机为 `gcfeed.interaction`，路由键为 `interaction.action_changed`，队列为 `gcfeed.interaction.action_changed`。
+每个视频一份计数 Hash，个人状态另存。Redis 写入或投递失败时同步写库。默认交换机为 `gcfeed.interaction`，路由键为 `interaction.action_changed`，落库队列为 `gcfeed.interaction.action_changed`，热榜和通知队列分别追加 `.hot` 和 `.notify`。
 
 Worker 每 5 分钟按 MySQL 有效明细核对一批点赞数和收藏数，跳过近期写入的缓存。对账无法补发因队列积压被跳过的取消操作。详见[互动模块](modules/interaction.md)。
 

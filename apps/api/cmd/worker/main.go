@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	applicationinteraction "GCFeed/internal/application/interaction"
+	applicationmessage "GCFeed/internal/application/message"
 	applicationvideo "GCFeed/internal/application/video"
 	infracache "GCFeed/internal/infra/cache"
 	infraconfig "GCFeed/internal/infra/config"
@@ -16,6 +17,7 @@ import (
 	inframq "GCFeed/internal/infra/mq"
 	infrafeed "GCFeed/internal/infra/persistence/feed"
 	infrainteraction "GCFeed/internal/infra/persistence/interaction"
+	inframessage "GCFeed/internal/infra/persistence/message"
 	migration "GCFeed/internal/infra/persistence/migration"
 	infravideo "GCFeed/internal/infra/persistence/video"
 
@@ -86,6 +88,16 @@ func startWorkers(ctx context.Context, cfg *infraconfig.Config, gormDB *gorm.DB,
 	interactionRepo := infrainteraction.New(gormDB)
 	actionWorker := applicationinteraction.NewActionWorker(interactionRepo, rabbitMQ)
 	if err := actionWorker.Start(ctx); err != nil {
+		return err
+	}
+	messages := applicationmessage.New(inframessage.New(gormDB))
+	effects := applicationinteraction.New(interactionRepo,
+		applicationinteraction.WithHotScoreRecorder(feedCache),
+		applicationinteraction.WithMessageWriter(applicationmessage.NewMessageWriter(messages)))
+	if err := rabbitMQ.ConsumeActionHotScore(ctx, effects.HandleActionHotScore); err != nil {
+		return err
+	}
+	if err := rabbitMQ.ConsumeLikeNotification(ctx, effects.HandleLikeNotification); err != nil {
 		return err
 	}
 

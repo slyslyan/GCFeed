@@ -737,7 +737,7 @@ func newMemoryHotScoreRecorder() *memoryHotScoreRecorder {
 	}
 }
 
-func (r *memoryHotScoreRecorder) AddHotScore(ctx context.Context, videoID int64, scoreDelta int, at time.Time) error {
+func (r *memoryHotScoreRecorder) AddHotScore(ctx context.Context, videoID int64, scoreDelta int, at time.Time, eventID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

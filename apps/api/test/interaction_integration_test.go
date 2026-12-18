@@ -12,10 +12,13 @@ import (
 	"time"
 
 	applicationinteraction "GCFeed/internal/application/interaction"
+	applicationmessage "GCFeed/internal/application/message"
 	domaininteraction "GCFeed/internal/domain/interaction"
 	domainvideo "GCFeed/internal/domain/video"
 	infracache "GCFeed/internal/infra/cache"
+	infraaccount "GCFeed/internal/infra/persistence/account"
 	infrainteraction "GCFeed/internal/infra/persistence/interaction"
+	inframessage "GCFeed/internal/infra/persistence/message"
 	infravideo "GCFeed/internal/infra/persistence/video"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -173,6 +176,67 @@ type uncertainActionPublisher struct {
 func (p *uncertainActionPublisher) PublishActionChanged(_ context.Context, e *applicationinteraction.ActionChangedEvent) error {
 	p.event = e
 	return errors.New("lost publisher confirmation")
+}
+
+func TestActionEffectsAfterLostConfirmation(t *testing.T) {
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set TEST_REDIS_ADDR for Redis tests")
+	}
+	db, id := actionTestDB(t)
+	if err := db.AutoMigrate(&infraaccount.UserModel{}, &inframessage.MessageModel{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&infraaccount.UserModel{ID: 42, Account: "tester", Nickname: "Alice", Role: "user"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: 13})
+	defer client.Close()
+	if n, err := client.DBSize(ctx).Result(); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
+		t.Skip("lost confirmation test requires an empty Redis DB 13")
+	}
+	defer client.Del(ctx, fmt.Sprintf("video:stat:v2:%d", id), fmt.Sprintf("interaction:action:v1:42:%d:like", id))
+	cache := infracache.NewFeedCache(client)
+	repo := infrainteraction.New(db)
+	pub := &uncertainActionPublisher{}
+	svc := applicationinteraction.New(repo, applicationinteraction.WithAsyncActionPipeline(cache, pub),
+		applicationinteraction.WithHotScoreRecorder(cache),
+		applicationinteraction.WithMessageWriter(applicationmessage.NewMessageWriter(applicationmessage.New(inframessage.New(db)))))
+	if _, err := svc.Like(ctx, 42, id, "like"); err != nil || pub.event == nil {
+		t.Fatal("expected publish and fallback", err)
+	}
+	bucket := "feed:hot:minute:v1:" + pub.event.OccurredAt.UTC().Format("200601021504")
+	defer client.Del(ctx, bucket, bucket+":events")
+	check := func() {
+		t.Helper()
+		if stat, err := repo.GetActionSnapshot(ctx, 42, id, "LIKE"); err != nil || stat.LikeCount != 1 {
+			t.Fatalf("unexpected persisted count: %+v err=%v", stat, err)
+		}
+		if score, err := client.ZScore(ctx, bucket, fmt.Sprintf("%020d", id)).Result(); err != nil || score != 3 {
+			t.Fatalf("score=%v err=%v", score, err)
+		}
+		var notices []inframessage.MessageModel
+		if err := db.Find(&notices).Error; err != nil || len(notices) != 1 || notices[0].UserID != 99 || notices[0].ActorID != 42 || notices[0].ActorNickname != "Alice" {
+			t.Fatalf("unexpected notifications: %+v err=%v", notices, err)
+		}
+	}
+	check()
+	worker := applicationinteraction.NewActionWorker(repo, nil)
+	for i := 0; i < 2; i++ {
+		if err := worker.HandleActionChanged(ctx, pub.event); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.HandleActionHotScore(ctx, pub.event); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.HandleLikeNotification(ctx, pub.event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
 }
 
 func TestActionCacheLossAndFallback(t *testing.T) {
