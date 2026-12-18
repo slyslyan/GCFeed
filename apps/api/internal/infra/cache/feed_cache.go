@@ -24,6 +24,8 @@ const hotMinuteBucketTTL = 2 * time.Hour
 const hotWindowCacheTTL = 2 * time.Minute
 const hotSnapshotTTL = 30 * time.Minute
 
+const actionWriteGrace = time.Minute
+const actionCheckTTL = 5 * time.Minute
 const actionStateTTL = 30 * 24 * time.Hour
 const actionStatTTL = 24 * time.Hour
 const followingIndexKeyTTL = 30 * 24 * time.Hour
@@ -458,9 +460,29 @@ func (c *FeedCache) ListHotSnapshotPage(ctx context.Context, owner string, curso
 // 每个用户单独保存行为状态，同一视频的点赞、收藏共用 Feed 读取的计数 Hash。
 var actionStateScript = redis.NewScript(`
 local state, stat = KEYS[1], KEYS[2]
+if redis.call('EXISTS', KEYS[3]) == 1 then return {-1} end
+
 local target, idem, counter = tonumber(ARGV[1]), ARGV[2], ARGV[3]
-local last = redis.call('HMGET', state, 'status', 'idempotency_key')
-local status = tonumber(last[1]) or 0
+local now = tonumber(redis.call('TIME')[1])
+local last = redis.call('HMGET', state, 'status', 'idempotency_key', 'verified_until')
+local status = tonumber(last[1])
+local verified = (tonumber(last[3]) or 0) > now
+local unknown = (status ~= 1 and status ~= 2) or not last[2]
+local missing = unknown or not verified or
+    redis.call('HEXISTS', stat, 'like_count') == 0 or
+    redis.call('HEXISTS', stat, 'favorite_count') == 0 or
+    redis.call('HEXISTS', stat, 'comment_count') == 0
+if missing then
+    if not ARGV[8] then return {} end
+    -- 回源期间可能有新互动。只补缺失数据，保留刚刚写入、尚未落库的个人状态。
+    if unknown or (not verified and redis.call('TTL', state) <= tonumber(ARGV[5]) - tonumber(ARGV[7])) then
+        status, last[2] = tonumber(ARGV[8]), ARGV[9]
+    end
+    redis.call('HSET', state, 'verified_until', now + tonumber(ARGV[6]))
+    redis.call('HSETNX', stat, 'like_count', ARGV[10])
+    redis.call('HSETNX', stat, 'favorite_count', ARGV[11])
+    redis.call('HSETNX', stat, 'comment_count', ARGV[12])
+end
 local delta = 0
 if idem ~= '' and idem == last[2] then
     target = status
@@ -470,15 +492,17 @@ elseif target ~= 1 and status == 1 then
     delta = -1
 end
 
-redis.call('HSETNX', stat, 'like_count', ARGV[4])
-redis.call('HSETNX', stat, 'favorite_count', ARGV[5])
-redis.call('HSETNX', stat, 'comment_count', ARGV[6])
 if delta ~= 0 and redis.call('HINCRBY', stat, counter, delta) < 0 then
     redis.call('HSET', stat, counter, 0)
 end
-redis.call('EXPIRE', stat, ARGV[7])
-redis.call('HSET', state, 'status', target, 'idempotency_key', idem, 'updated_at', ARGV[8])
-redis.call('EXPIRE', state, ARGV[9])
+-- 重复点击不续计数保护期，否则对账会一直跳过该视频。
+if delta ~= 0 or redis.call('TTL', stat) < 0 then
+    redis.call('EXPIRE', stat, ARGV[4])
+end
+redis.call('HSET', state, 'status', target, 'idempotency_key', idem, 'updated_at', now)
+if delta ~= 0 or unknown or not verified then
+    redis.call('EXPIRE', state, ARGV[5])
+end
 
 local counts = redis.call('HMGET', stat, 'like_count', 'favorite_count')
 return {target, delta, counts[1], counts[2]}
@@ -488,7 +512,7 @@ func interactionActionKey(userID int64, videoID int64, actionType string) string
 	return fmt.Sprintf("interaction:action:v1:%d:%d:%s", userID, videoID, strings.ToLower(actionType))
 }
 
-func (c *FeedCache) SetActionState(ctx context.Context, userID, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*applicationinteraction.ActionStateResult, error) {
+func (c *FeedCache) SetActionState(ctx context.Context, userID, videoID int64, actionType string, active bool, idempotencyKey string, snapshot *domaininteraction.ActionSnapshot) (*applicationinteraction.ActionStateResult, error) {
 	actionType, err := domaininteraction.NormalizeActionType(actionType)
 	if err != nil {
 		return nil, err
@@ -498,17 +522,21 @@ func (c *FeedCache) SetActionState(ctx context.Context, userID, videoID int64, a
 	if active {
 		target = domaininteraction.ActionStatusActive
 	}
-	if initialStat == nil {
-		initialStat = &domaininteraction.VideoStat{}
+	keys := []string{interactionActionKey(userID, videoID, actionType), feedStatKey(videoID), deletedVideoKey(videoID)}
+	args := []any{target, idempotencyKey, strings.ToLower(actionType) + "_count",
+		int(actionStatTTL / time.Second), int(actionStateTTL / time.Second), int(actionCheckTTL / time.Second), int(actionWriteGrace / time.Second)}
+	if snapshot != nil {
+		args = append(args, snapshot.Status, snapshot.IdempotencyKey, snapshot.LikeCount, snapshot.FavoriteCount, snapshot.CommentCount)
 	}
-	keys := []string{interactionActionKey(userID, videoID, actionType), feedStatKey(videoID)}
-	values, err := actionStateScript.Run(ctx, c.client, keys,
-		target, idempotencyKey, strings.ToLower(actionType)+"_count",
-		initialStat.LikeCount, initialStat.FavoriteCount, initialStat.CommentCount,
-		int(actionStatTTL/time.Second), time.Now().UTC().Format(time.RFC3339Nano), int(actionStateTTL/time.Second),
-	).Int64Slice()
+	values, err := actionStateScript.Run(ctx, c.client, keys, args...).Int64Slice()
 	if err != nil {
 		return nil, err
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(values) == 1 && values[0] == -1 {
+		return nil, domaininteraction.ErrVideoNotFound
 	}
 	if len(values) != 4 {
 		return nil, fmt.Errorf("unexpected action response length: %d", len(values))
@@ -703,4 +731,24 @@ func cacheValueBytes(value any) ([]byte, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// 互动写入会把计数 TTL 重置为 24 小时。刚有写入时让出一分钟，避免
+// 把已投递但还未提交的增量刷掉。只改已有缓存的赞和收藏，不触碰评论与 TTL。
+const repairCountsScript = `
+local ttl = redis.call('TTL', KEYS[1])
+if ttl == -2 or ttl > tonumber(ARGV[3]) then return 0 end
+local old = redis.call('HMGET', KEYS[1], 'like_count', 'favorite_count')
+if old[1] == ARGV[1] and old[2] == ARGV[2] then return 0 end
+redis.call('HSET', KEYS[1], 'like_count', ARGV[1], 'favorite_count', ARGV[2])
+return 1
+`
+
+func (c *FeedCache) RepairCounts(ctx context.Context, stats []domaininteraction.VideoStat) error {
+	pipe := c.client.Pipeline()
+	for _, stat := range stats {
+		pipe.Eval(ctx, repairCountsScript, []string{feedStatKey(stat.VideoID)}, stat.LikeCount, stat.FavoriteCount, int((actionStatTTL-actionWriteGrace)/time.Second))
+	}
+	_, err := pipe.Exec(ctx)
+	return err
 }

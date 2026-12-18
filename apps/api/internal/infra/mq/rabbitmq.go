@@ -485,3 +485,14 @@ func normalizeRabbitMQConfig(cfg infraconfig.RabbitMQConfig) infraconfig.RabbitM
 	}
 	return cfg
 }
+
+// 被动查询只统计等待投递的消息。独立 channel 避免检查失败关闭消费者。
+func (r *RabbitMQ) HasReadyActions() (bool, error) {
+	ch, err := r.conn.Channel()
+	if err != nil {
+		return false, err
+	}
+	defer ch.Close()
+	q, err := ch.QueueDeclarePassive(r.config.ActionChangedQueue, true, false, false, false, nil)
+	return q.Messages > 0, err
+}

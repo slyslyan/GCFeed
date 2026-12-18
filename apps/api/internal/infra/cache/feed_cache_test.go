@@ -109,7 +109,7 @@ func TestSingleVideoActionHash(t *testing.T) {
 	videoID := time.Now().UnixMicro()
 	key := feedStatKey(videoID)
 	defer client.Del(ctx, key, interactionActionKey(42, videoID, like), interactionActionKey(43, videoID, favorite), interactionActionKey(43, videoID, like))
-	initial := &domaininteraction.VideoStat{VideoID: videoID, LikeCount: 20, FavoriteCount: 6, CommentCount: 3}
+	initial := &domaininteraction.ActionSnapshot{VideoStat: domaininteraction.VideoStat{VideoID: videoID, LikeCount: 20, FavoriteCount: 6, CommentCount: 3}, Status: domaininteraction.ActionStatusCanceled}
 	write := func(uid int64, kind string, active bool, idem string) *applicationinteraction.ActionStateResult {
 		t.Helper()
 		result, err := cache.SetActionState(ctx, uid, videoID, kind, active, idem, initial)
@@ -189,7 +189,7 @@ func TestConcurrentActionLua(t *testing.T) {
 	key := feedStatKey(videoID)
 	defer client.Del(ctx, key, interactionActionKey(42, videoID, domaininteraction.ActionTypeLike), interactionActionKey(43, videoID, domaininteraction.ActionTypeFavorite))
 	cache := NewFeedCache(client)
-	initial := &domaininteraction.VideoStat{VideoID: videoID}
+	initial := &domaininteraction.ActionSnapshot{VideoStat: domaininteraction.VideoStat{VideoID: videoID}, Status: domaininteraction.ActionStatusCanceled}
 	const workers = 32
 	var wg sync.WaitGroup
 	deltas := make(chan int, workers)
@@ -331,5 +331,78 @@ func TestHotSnapshotRedis(t *testing.T) {
 	client.Del(ctx, list)
 	if got := page("third", 1, 3); len(got) != 0 || client.Exists(ctx, list).Val() != 0 {
 		t.Fatalf("missing snapshot must not rebuild on continuation: %v", got)
+	}
+}
+
+func TestRedisFirstMissAndRepair(t *testing.T) {
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set TEST_REDIS_ADDR for Lua")
+	}
+	ctx := t.Context()
+	c := redis.NewClient(&redis.Options{Addr: addr})
+	defer c.Close()
+	cache := NewFeedCache(c)
+	id := time.Now().UnixMicro()
+	const kind = domaininteraction.ActionTypeLike
+	key, state := feedStatKey(id), interactionActionKey(42, id, kind)
+	defer c.Del(ctx, key, state, deletedVideoKey(id))
+	write := func(active bool, s *domaininteraction.ActionSnapshot) (*applicationinteraction.ActionStateResult, error) {
+		return cache.SetActionState(ctx, 42, id, kind, active, "", s)
+	}
+	if r, err := write(true, nil); r != nil || err != nil || c.Exists(ctx, key, state).Val() != 0 {
+		t.Fatalf("miss must be read only: %+v %v", r, err)
+	}
+	snap := &domaininteraction.ActionSnapshot{VideoStat: domaininteraction.VideoStat{VideoID: id, CommentCount: 4}, Status: domaininteraction.ActionStatusCanceled}
+	if r, err := write(true, snap); err != nil || r == nil || r.LikeCount != 1 {
+		t.Fatalf("fill: %+v %v", r, err)
+	}
+	if r, err := write(true, snap); err != nil || r == nil || r.Delta != 0 || r.LikeCount != 1 {
+		t.Fatalf("delayed fill overwrote a newer like: %+v %v", r, err)
+	}
+	if err := c.HDel(ctx, key, "favorite_count").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := write(false, nil); err != nil || r != nil || c.HGet(ctx, key, "like_count").Val() != "1" {
+		t.Fatalf("partial miss: %+v %v", r, err)
+	}
+	if r, err := write(true, snap); err != nil || r == nil || r.LikeCount != 1 {
+		t.Fatalf("partial restore: %+v %v", r, err)
+	}
+	repair := []domaininteraction.VideoStat{{VideoID: id, LikeCount: 0, FavoriteCount: 2}, {VideoID: id + 1, LikeCount: 1}}
+	if err := cache.RepairCounts(ctx, repair); err != nil || c.HGet(ctx, key, "like_count").Val() != "1" || c.Exists(ctx, feedStatKey(id+1)).Val() != 0 {
+		t.Fatalf("pending or absent key touched: %v", err)
+	}
+	if err := c.Expire(ctx, key, time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := write(true, nil); err != nil || r == nil || r.Delta != 0 || c.TTL(ctx, key).Val() > time.Hour {
+		t.Fatalf("retry delayed reconciliation: %+v %v", r, err)
+	}
+	if err := cache.RepairCounts(ctx, repair); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := cache.GetStats(ctx, []int64{id})
+	got := stats[id]
+	if err != nil || got == nil || got.LikeCount != 0 || got.FavoriteCount != 2 || got.CommentCount != 4 || c.TTL(ctx, key).Val() > time.Hour || c.TTL(ctx, key).Val() <= 0 {
+		t.Fatalf("repair changed comments/TTL or left stale counts: %+v %v", got, err)
+	}
+	if err := c.HSet(ctx, state, "verified_until", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := write(false, nil); r != nil || err != nil {
+		t.Fatalf("expired state must recheck publication: %+v %v", r, err)
+	}
+	if err := c.Expire(ctx, state, time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := write(false, snap); err != nil || r == nil || r.Active || r.Delta != 0 {
+		t.Fatalf("expired state must use committed cancellation: %+v %v", r, err)
+	}
+	if err := cache.MarkVideoDeleted(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := write(true, snap); err != domaininteraction.ErrVideoNotFound {
+		t.Fatalf("delete during SQL read: %v", err)
 	}
 }

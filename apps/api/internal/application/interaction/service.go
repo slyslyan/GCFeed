@@ -54,9 +54,9 @@ type ActionStateResult struct {
 	IdempotencyKey string
 }
 
-// ActionStateStore 保存点赞收藏的快速状态和计数。
+// ActionStateStore 在缓存不完整且没有提供快照时返回 (nil, nil)，不做任何写入。
 type ActionStateStore interface {
-	SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*ActionStateResult, error)
+	SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, snapshot *domaininteraction.ActionSnapshot) (*ActionStateResult, error)
 }
 
 // ActionEventPublisher 投递点赞收藏变更事件。
@@ -299,16 +299,22 @@ func (s *Service) setAction(ctx context.Context, userID int64, videoID int64, ac
 }
 
 func (s *Service) setActionAsync(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*ActionResult, error) {
-	initialStat, err := s.repo.GetVideoStat(ctx, videoID)
-	if err != nil {
-		if errors.Is(err, domaininteraction.ErrVideoNotFound) {
+	store := s.actionStateStore
+	state, err := store.SetActionState(ctx, userID, videoID, actionType, active, idempotencyKey, nil)
+	if err == nil && state == nil {
+		snapshot, loadErr := s.repo.GetActionSnapshot(ctx, userID, videoID, actionType)
+		if errors.Is(loadErr, domaininteraction.ErrVideoNotFound) {
 			return nil, domaininteraction.ErrVideoNotFound
 		}
-		return nil, ErrUpdateInteractionFailed
+		if loadErr != nil {
+			return nil, ErrUpdateInteractionFailed
+		}
+		state, err = store.SetActionState(ctx, userID, videoID, actionType, active, idempotencyKey, snapshot)
 	}
-
-	state, err := s.actionStateStore.SetActionState(ctx, userID, videoID, actionType, active, idempotencyKey, initialStat)
-	if err != nil {
+	if errors.Is(err, domaininteraction.ErrVideoNotFound) {
+		return nil, domaininteraction.ErrVideoNotFound
+	}
+	if err != nil || state == nil {
 		return s.setActionSync(ctx, userID, videoID, actionType, active, idempotencyKey)
 	}
 

@@ -212,8 +212,12 @@ sequenceDiagram
   C->>R: PUT /api/videos/{videoId}/like
   R->>H: Interaction.Like
   H->>S: Like
-  S->>Repo: GetVideoStat 校验视频并读总数
-  S->>Redis: Lua 更新个人状态与视频计数
+  S->>Redis: Lua 检查删除标记、个人状态、校验有效期和三个总数
+  opt 缺失或校验过期
+    S->>Repo: GetActionSnapshot 校验发布状态并取个人行为与总数
+    S->>Redis: 再次检查并补齐缺失字段，原子更新状态与计数
+  end
+  Note over S,Redis: 缓存完整时第一次 Lua 已完成更新
   alt 状态变化且投递成功
     S->>MQ: 投递目标状态并等待发布确认
     MQ-->>S: 确认收件
@@ -225,6 +229,7 @@ sequenceDiagram
   else 状态未变化
     S-->>H: 返回现有状态和计数
   end
+  Note over W,Redis: Worker 每 5 分钟按有效行为核对一批计数，队列积压时暂缓修正缓存
 
   C->>R: GET /api/feed-items?scene=hot&limit=10
   R->>H: Feed.ListFeedItems

@@ -95,6 +95,7 @@ func startWorkers(ctx context.Context, cfg *infraconfig.Config, gormDB *gorm.DB,
 	if err := fanoutWorker.Start(ctx); err != nil {
 		return err
 	}
+	go applicationinteraction.RunReconciliation(ctx, interactionRepo, feedCache, rabbitMQ)
 	go applicationvideo.NewPublicationRelay(infravideo.NewWithOutbox(gormDB), rabbitMQ).Run(ctx)
 	return nil
 }

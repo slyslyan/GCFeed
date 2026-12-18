@@ -108,3 +108,16 @@ func TestConsumerClosed(t *testing.T) {
 		t.Fatal("closed channel reported success")
 	}
 }
+
+func TestHasReadyActions(t *testing.T) {
+	r := testBroker(t)
+	if busy, err := r.HasReadyActions(); err != nil || busy {
+		t.Fatalf("empty: busy=%v err=%v", busy, err)
+	}
+	if err := r.PublishActionChanged(t.Context(), &interaction.ActionChangedEvent{EventID: "pending", UserID: 1, VideoID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := r.HasReadyActions(); err != nil || !busy {
+		t.Fatalf("backlog: busy=%v err=%v", busy, err)
+	}
+}

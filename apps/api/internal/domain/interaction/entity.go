@@ -60,6 +60,13 @@ type VideoStat struct {
 	FavoriteCount int
 }
 
+// ActionSnapshot 是同一次回源查到的公开视频计数和当前用户的一种互动状态。
+type ActionSnapshot struct {
+	VideoStat
+	Status         int
+	IdempotencyKey string
+}
+
 // UserProfile 保存互动消息需要展示的用户资料。
 type UserProfile struct {
 	ID        int64

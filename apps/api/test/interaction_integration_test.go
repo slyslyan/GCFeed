@@ -193,7 +193,7 @@ func TestActionCacheLossAndFallback(t *testing.T) {
 	if _, err := svc.Like(ctx, 42, id, "A"); err != nil {
 		t.Fatal(err)
 	}
-	if stat, err := repo.GetVideoStat(ctx, id); err != nil || stat.LikeCount != 0 || len(queue.events) != 1 {
+	if stat, err := repo.GetActionSnapshot(ctx, 42, id, domaininteraction.ActionTypeLike); err != nil || stat.LikeCount != 0 || len(queue.events) != 1 {
 		t.Fatalf("before worker: %+v events=%d err=%v", stat, len(queue.events), err)
 	}
 	if err := worker.Start(ctx); err != nil {
@@ -217,7 +217,143 @@ func TestActionCacheLossAndFallback(t *testing.T) {
 	if err := worker.HandleActionChanged(ctx, pub.event); err != nil {
 		t.Fatal(err)
 	}
-	if stat, err := repo.GetVideoStat(ctx, id); err != nil || stat.LikeCount != 0 {
+	if stat, err := repo.GetActionSnapshot(ctx, 42, id, domaininteraction.ActionTypeLike); err != nil || stat.LikeCount != 0 {
 		t.Fatalf("duplicate cancellation: %+v err=%v", stat, err)
+	}
+}
+
+func TestRedisFirstActions(t *testing.T) {
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set TEST_REDIS_ADDR for interaction cache")
+	}
+	db, id := actionTestDB(t)
+	ctx := t.Context()
+	repo := infrainteraction.New(db)
+	c := redis.NewClient(&redis.Options{Addr: addr})
+	defer c.Close()
+	cache := infracache.NewFeedCache(c)
+	events := newMemoryActionPipeline()
+	svc := applicationinteraction.New(repo, applicationinteraction.WithAsyncActionPipeline(cache, events))
+	stat := fmt.Sprintf("video:stat:v2:%d", id)
+	state := fmt.Sprintf("interaction:action:v1:42:%d:favorite", id)
+	defer c.Del(ctx, stat, state, fmt.Sprintf("video:deleted:v2:%d", id))
+
+	// 统计真实的 GORM 读取。这个测试不装配通知，Worker 使用独立的消费阶段。
+	var reads atomic.Int32
+	if err := db.Callback().Query().Before("gorm:query").Register("test:action_reads", func(*gorm.DB) { reads.Add(1) }); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := svc.Favorite(ctx, 42, id, "A"); err != nil || !r.Active || r.FavoriteCount != 1 || reads.Load() != 1 {
+		t.Fatalf("cold favorite: %+v, reads=%d, err=%v", r, reads.Load(), err)
+	}
+	if r, err := svc.Favorite(ctx, 42, id, "A"); err != nil || r.FavoriteCount != 1 || reads.Load() != 1 || events.EventCount() != 1 {
+		t.Fatalf("retry: %+v, reads=%d, events=%d, err=%v", r, reads.Load(), events.EventCount(), err)
+	}
+	if r, err := svc.Unfavorite(ctx, 42, id, "B"); err != nil || r.Active || r.FavoriteCount != 0 || reads.Load() != 1 || events.EventCount() != 2 {
+		t.Fatalf("hot cancellation: %+v, reads=%d, err=%v", r, reads.Load(), err)
+	}
+	// 模拟已提交的收藏，删除个人键。回源须查到用户状态和最近一次幂等键。
+	if _, _, _, err := repo.SetAction(ctx, 42, id, domaininteraction.ActionTypeFavorite, true, "C"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HSet(ctx, stat, "favorite_count", 1, "like_count", 7).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Del(ctx, state).Err(); err != nil {
+		t.Fatal(err)
+	}
+	reads.Store(0)
+	if r, err := svc.Unfavorite(ctx, 42, id, "C"); err != nil || !r.Active || r.FavoriteCount != 1 || r.LikeCount != 7 || reads.Load() != 1 || events.EventCount() != 2 {
+		t.Fatalf("restore state incl. idempotency: %+v, reads=%d, err=%v", r, reads.Load(), err)
+	}
+	if err := c.Del(ctx, state).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := svc.Unfavorite(ctx, 42, id, "D"); err != nil || r.Active || r.FavoriteCount != 0 || r.LikeCount != 7 || reads.Load() != 2 || events.EventCount() != 3 {
+		t.Fatalf("cold cancellation: %+v, reads=%d, err=%v", r, reads.Load(), err)
+	}
+	if err := applicationinteraction.NewActionWorker(repo, nil).HandleActionChanged(ctx, events.events[2]); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := repo.GetActionSnapshot(ctx, 42, id, domaininteraction.ActionTypeFavorite); err != nil || snap.Status != domaininteraction.ActionStatusCanceled || snap.FavoriteCount != 0 {
+		t.Fatalf("committed cancellation: %+v err=%v", snap, err)
+	}
+	if err := cache.MarkVideoDeleted(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	reads.Store(0)
+	if _, err := svc.Favorite(ctx, 42, id, "E"); !errors.Is(err, domaininteraction.ErrVideoNotFound) || events.EventCount() != 3 || reads.Load() != 0 {
+		t.Fatalf("deleted video: err=%v events=%d reads=%d", err, events.EventCount(), reads.Load())
+	}
+}
+
+func TestReconcileCounts(t *testing.T) {
+	db, id := actionTestDB(t)
+	ctx := t.Context()
+	repo := infrainteraction.New(db)
+	for _, uid := range []int64{1, 2} {
+		if _, _, _, err := repo.SetAction(ctx, uid, id, domaininteraction.ActionTypeLike, true, "L"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := repo.SetAction(ctx, 1, id, domaininteraction.ActionTypeLike, false, "U"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&infravideo.VideoStatModel{}).Where("video_id = ?", id).Updates(map[string]any{"like_count": 8, "favorite_count": 4, "comment_count": 5}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&infravideo.VideoStatModel{VideoID: id + 1, FavoriteCount: 2}).Error; err != nil {
+		t.Fatal(err)
+	}
+	page, next, err := repo.ReconcileCounts(ctx, 0, 1)
+	if err != nil || next != id || len(page) != 1 || page[0].LikeCount != 1 || page[0].FavoriteCount != 0 {
+		t.Fatalf("first=%+v next=%d err=%v", page, next, err)
+	}
+	var row infravideo.VideoStatModel
+	if err := db.First(&row, id).Error; err != nil || row.LikeCount != 1 || row.FavoriteCount != 0 || row.CommentCount != 5 {
+		t.Fatalf("repaired=%+v err=%v", row, err)
+	}
+	page, next, err = repo.ReconcileCounts(ctx, next, 2)
+	if err != nil || next != 0 || len(page) != 1 || page[0].VideoID != id+1 || page[0].FavoriteCount != 0 {
+		t.Fatalf("second=%+v next=%d err=%v", page, next, err)
+	}
+	if err := db.First(&infravideo.VideoStatModel{}, "video_id = ? AND favorite_count=0", id+1).Error; err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := repo.ReconcileCounts(canceled, 0, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled: %v", err)
+	}
+}
+
+// 在对账读完、回写前模拟正常消费提交。旧快照不得写回任一侧。
+func TestReconcileSkipsConcurrentUpdate(t *testing.T) {
+	db, id := actionTestDB(t)
+	ctx := t.Context()
+	repo := infrainteraction.New(db)
+	if err := db.Exec("UPDATE video_stat SET like_count=5 WHERE video_id=?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	var written atomic.Bool
+	if err := db.Callback().Update().Before("gorm:update").Register("test:new_like", func(tx *gorm.DB) {
+		if tx.Statement.Table == "video_stat" && written.CompareAndSwap(false, true) {
+			if _, _, _, err := repo.SetAction(ctx, 42, id, domaininteraction.ActionTypeLike, true, "A"); err != nil {
+				tx.AddError(err)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := repo.ReconcileCounts(ctx, 0, 10)
+	if err != nil || !written.Load() || len(page) != 0 {
+		t.Fatalf("stale cache repair: %+v, err=%v", page, err)
+	}
+	if stat, err := repo.GetActionSnapshot(ctx, 42, id, domaininteraction.ActionTypeLike); err != nil || stat.LikeCount != 6 {
+		t.Fatalf("concurrent like lost: %+v err=%v", stat, err)
+	}
+	if page, _, err = repo.ReconcileCounts(ctx, 0, 10); err != nil || len(page) != 1 || page[0].LikeCount != 1 {
+		t.Fatalf("next reconciliation: %+v err=%v", page, err)
 	}
 }

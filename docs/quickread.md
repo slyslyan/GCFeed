@@ -193,15 +193,16 @@ DELETE /api/videos/{videoId}/favorite
 ```text
 HTTP Handler
   -> Interaction Service
-  -> MySQL 校验视频已发布并读取总数
-  -> Redis Lua 原子更新个人状态和视频总数
+  -> Redis Lua 检查删除标记、个人状态与视频计数
+  -> 缓存不全或校验过期时查询 MySQL，再执行 Lua
+  -> Lua 在数据齐全时原子更新个人状态和总数
   -> 有变化时向 RabbitMQ 投递目标状态，确认后由 API 处理热榜和点赞通知
   -> Worker 检查事件时间，在同一事务中写 interaction_action 和 video_stat
 ```
 
 每个视频一份计数 Hash，个人状态另存。Redis 写入或投递失败时同步写库。默认交换机为 `gcfeed.interaction`，路由键为 `interaction.action_changed`，队列为 `gcfeed.interaction.action_changed`。
 
-MySQL 记录已提交的行为和计数。积压时可能漏掉取消操作，个人状态键丢失后也可能无法取消。详见[互动模块](modules/interaction.md)。
+Worker 每 5 分钟按 MySQL 有效明细核对一批点赞数和收藏数，跳过近期写入的缓存。对账无法补发因队列积压被跳过的取消操作。详见[互动模块](modules/interaction.md)。
 
 ### 4.6 CPU 双塔推荐链路
 

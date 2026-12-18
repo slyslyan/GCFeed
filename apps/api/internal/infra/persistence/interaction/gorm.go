@@ -42,25 +42,21 @@ func New(db *gorm.DB) *Repository {
 	return &Repository{db: db}
 }
 
-// GetVideoStat 读取公开视频当前互动计数。
-func (r *Repository) GetVideoStat(ctx context.Context, videoID int64) (*domaininteraction.VideoStat, error) {
-	var stat infravideo.VideoStatModel
+// 同一条语句读取计数和个人状态。没有行为行表示未点赞或未收藏。
+func (r *Repository) GetActionSnapshot(ctx context.Context, userID, videoID int64, actionType string) (*domaininteraction.ActionSnapshot, error) {
+	var snapshot domaininteraction.ActionSnapshot
 	err := r.db.WithContext(ctx).
 		Table("video_stat AS vs").
-		Select("vs.video_id, vs.like_count, vs.comment_count, vs.favorite_count, vs.created_at, vs.updated_at").
+		Select(`vs.video_id, vs.like_count, vs.comment_count, vs.favorite_count,
+            COALESCE(a.status, ?) AS status, COALESCE(a.idempotency_key, '') AS idempotency_key`, domaininteraction.ActionStatusCanceled).
 		Joins("JOIN video AS v ON v.id = vs.video_id").
+		Joins("LEFT JOIN interaction_action AS a ON a.video_id = vs.video_id AND a.user_id = ? AND a.action_type = ?", userID, actionType).
 		Where("vs.video_id = ? AND v.status = ?", videoID, domainvideo.StatusPublished).
-		Take(&stat).
-		Error
+		Take(&snapshot).Error
 	if err != nil {
 		return nil, mapVideoError(err)
 	}
-	return &domaininteraction.VideoStat{
-		VideoID:       stat.VideoID,
-		LikeCount:     stat.LikeCount,
-		CommentCount:  stat.CommentCount,
-		FavoriteCount: stat.FavoriteCount,
-	}, nil
+	return &snapshot, nil
 }
 
 // GetVideoAuthorID 读取公开视频作者 ID，用于互动消息通知。
@@ -580,6 +576,47 @@ func isDuplicateKeyError(err error) bool {
 	}
 	var mysqlErr *mysql.MySQLError
 	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1062
+}
+
+// ReconcileCounts 在一条语句的快照里按有效明细核对总数。子查询走
+// idx_video_type_status，主查询按 video_id 分页，不聚合整张行为表。
+func (r *Repository) ReconcileCounts(ctx context.Context, after int64, limit int) ([]domaininteraction.VideoStat, int64, error) {
+	var rows []struct {
+		domaininteraction.VideoStat
+		StoredLikes     int
+		StoredFavorites int
+	}
+	db := r.db.WithContext(ctx)
+	err := db.Table("video_stat AS vs").
+		Select(`vs.video_id, vs.like_count AS stored_likes, vs.favorite_count AS stored_favorites,
+        (SELECT COUNT(*) FROM interaction_action WHERE video_id=vs.video_id AND action_type=? AND status=?) AS like_count,
+        (SELECT COUNT(*) FROM interaction_action WHERE video_id=vs.video_id AND action_type=? AND status=?) AS favorite_count`,
+			domaininteraction.ActionTypeLike, domaininteraction.ActionStatusActive, domaininteraction.ActionTypeFavorite, domaininteraction.ActionStatusActive).
+		Where("vs.video_id > ?", after).Order("vs.video_id").Limit(limit).Scan(&rows).Error
+	if err != nil {
+		return nil, after, err
+	}
+	var next int64
+	if len(rows) > 0 && len(rows) == limit {
+		next = rows[len(rows)-1].VideoID
+	}
+	stats := make([]domaininteraction.VideoStat, 0, len(rows))
+	for _, row := range rows {
+		if row.LikeCount != row.StoredLikes || row.FavoriteCount != row.StoredFavorites {
+			// 普通写事务可能已更新了总数。条件不再匹配时跳过，避免旧结果覆盖新写入。
+			result := db.Model(&infravideo.VideoStatModel{}).
+				Where("video_id = ? AND like_count = ? AND favorite_count = ?", row.VideoID, row.StoredLikes, row.StoredFavorites).
+				Updates(map[string]any{"like_count": row.LikeCount, "favorite_count": row.FavoriteCount})
+			if result.Error != nil {
+				return nil, after, result.Error
+			}
+			if result.RowsAffected == 0 {
+				continue
+			}
+		}
+		stats = append(stats, row.VideoStat)
+	}
+	return stats, next, nil
 }
 
 var _ domaininteraction.Repository = (*Repository)(nil)

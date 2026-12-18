@@ -66,6 +66,7 @@ type memoryInteractionStat struct {
 // memoryInteractionRepo 是互动测试用内存仓储，模拟点赞、收藏、评论和计数。
 type memoryInteractionRepo struct {
 	mu            sync.Mutex
+	snapshotReads int
 	nextActionID  int64
 	nextCommentID int64
 	videos        map[int64]memoryInteractionVideo
@@ -144,21 +145,22 @@ func newMemoryInteractionRepo() *memoryInteractionRepo {
 	}
 }
 
-// GetVideoStat 模拟读取视频当前互动计数。
-func (r *memoryInteractionRepo) GetVideoStat(ctx context.Context, videoID int64) (*domaininteraction.VideoStat, error) {
+func (r *memoryInteractionRepo) GetActionSnapshot(ctx context.Context, userID, videoID int64, actionType string) (*domaininteraction.ActionSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
 	if !r.videoPublished(videoID) {
 		return nil, domaininteraction.ErrVideoNotFound
 	}
+	r.snapshotReads++
 	stat := r.stats[videoID]
-	return &domaininteraction.VideoStat{
-		VideoID:       videoID,
-		LikeCount:     stat.LikeCount,
-		CommentCount:  stat.CommentCount,
-		FavoriteCount: stat.FavoriteCount,
-	}, nil
+	snapshot := &domaininteraction.ActionSnapshot{
+		VideoStat: domaininteraction.VideoStat{VideoID: videoID, LikeCount: stat.LikeCount, CommentCount: stat.CommentCount, FavoriteCount: stat.FavoriteCount},
+		Status:    domaininteraction.ActionStatusCanceled,
+	}
+	if a := r.actions[memoryInteractionActionKey(userID, videoID, actionType)]; a != nil {
+		snapshot.Status, snapshot.IdempotencyKey = a.Status, a.IdempotencyKey
+	}
+	return snapshot, nil
 }
 
 // GetVideoAuthorID 模拟读取公开视频作者。
@@ -602,6 +604,10 @@ func TestInteractionAsyncActionPipeline(t *testing.T) {
 		t.Fatalf("unexpected async reverse replay: result=%+v events=%d", replayedUnlike, pipeline.EventCount())
 	}
 
+	if repo.snapshotReads != 1 {
+		t.Fatalf("first request and two replays: got %d snapshot queries, want 1", repo.snapshotReads)
+	}
+
 	worker := applicationinteraction.NewActionWorker(repo, pipeline)
 	if err := worker.Start(context.Background()); err != nil {
 		t.Fatalf("start worker: %v", err)
@@ -802,13 +808,20 @@ func (w *memoryInteractionMessageWriter) Messages() []memoryInteractionMessage {
 	return items
 }
 
-func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*applicationinteraction.ActionStateResult, error) {
+func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.ActionSnapshot) (*applicationinteraction.ActionStateResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	key := memoryInteractionActionKey(userID, videoID, actionType)
 	state := p.states[key]
-	if _, exists := p.stats[videoID]; !exists && initialStat != nil {
+	_, exists := p.stats[videoID]
+	if initialStat == nil && (state == nil || !exists) {
+		return nil, nil
+	}
+	if state == nil {
+		state = &applicationinteraction.ActionStateResult{Active: initialStat.Status == domaininteraction.ActionStatusActive, IdempotencyKey: initialStat.IdempotencyKey}
+	}
+	if !exists {
 		p.stats[videoID] = memoryInteractionStat{
 			LikeCount:     initialStat.LikeCount,
 			CommentCount:  initialStat.CommentCount,
@@ -816,11 +829,7 @@ func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64,
 		}
 	}
 	delta := 0
-	if state == nil {
-		if active {
-			delta = 1
-		}
-	} else if state.Active != active {
+	if state.Active != active {
 		if active {
 			delta = 1
 		} else {
@@ -828,7 +837,7 @@ func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64,
 		}
 	}
 	effectiveActive := active
-	if state != nil && idempotencyKey != "" && state.IdempotencyKey == strings.TrimSpace(idempotencyKey) {
+	if idempotencyKey != "" && state.IdempotencyKey == strings.TrimSpace(idempotencyKey) {
 		effectiveActive = state.Active
 		delta = 0
 	}
