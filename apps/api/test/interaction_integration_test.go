@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +73,55 @@ func actionTestDB(t *testing.T) (*gorm.DB, int64) {
 		t.Fatal(err)
 	}
 	return db, id
+}
+
+func TestActionConcurrentFirstWritesOnDifferentVideos(t *testing.T) {
+	db, id := actionTestDB(t)
+	if err := db.Create(&infravideo.VideoModel{ID: id + 1, AuthorID: 99, Status: domainvideo.StatusPublished}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&infravideo.VideoStatModel{VideoID: id + 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 在空行为表中，让两个事务都查空后再插入。若对不存在的行做 FOR UPDATE，
+	// InnoDB 在默认的 REPEATABLE READ 下可能锁住同一索引间隙，导致插入死锁。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bothRead := make(chan struct{})
+	var reads atomic.Int32
+	if err := db.Callback().Query().After("gorm:query").Register("test:both_actions_missing", func(tx *gorm.DB) {
+		if tx.Statement.Table != "interaction_action" || !errors.Is(tx.Error, gorm.ErrRecordNotFound) {
+			return
+		}
+		if reads.Add(1) == 2 {
+			close(bothRead)
+		}
+		select {
+		case <-bothRead:
+		case <-ctx.Done():
+			tx.AddError(ctx.Err())
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := infrainteraction.New(db)
+	var wg sync.WaitGroup
+	for i, kind := range []string{domaininteraction.ActionTypeLike, domaininteraction.ActionTypeFavorite} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, count, delta, err := repo.SetAction(ctx, int64(i+1), id+int64(i), kind, true, "", 1)
+			if err != nil || count != 1 || delta != 1 {
+				t.Errorf("first %s: count=%d delta=%d err=%v", kind, count, delta, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if reads.Load() != 2 {
+		t.Fatalf("expected two concurrent misses, got %d", reads.Load())
+	}
 }
 
 func TestActionOrderedTransaction(t *testing.T) {

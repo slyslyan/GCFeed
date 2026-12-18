@@ -112,9 +112,9 @@ func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64,
 			return err
 		}
 
-		// 锁定用户在该视频上的同类行为记录，避免并发请求同时改计数。
-		findErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("user_id = ? AND video_id = ? AND action_type = ?", userID, videoID, actionType).
+		// 同视频的写入已由 video 行锁串行化。拿到锁后才做第一次普通读，
+		// 避免首次互动对不存在的行为加间隙锁，阻塞其他视频的并发插入。
+		findErr := tx.Where("user_id = ? AND video_id = ? AND action_type = ?", userID, videoID, actionType).
 			Take(&action).
 			Error
 		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
