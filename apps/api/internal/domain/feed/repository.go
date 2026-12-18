@@ -10,12 +10,17 @@ type Repository interface {
 	ListHotPage(ctx context.Context, cursor *HotCursor, limit int) ([]*FeedPageItem, error)
 	// ListFollowingPage 按发布时间倒序读取当前用户关注流，包含普通作者 inbox 和大 V 拉取结果。
 	ListFollowingPage(ctx context.Context, viewerID int64, cursor *TimelineCursor, limit int) ([]*FeedPageItem, error)
-	// ListFollowingPullAuthorIDs 查询当前用户关注的大 V 作者 ID，用于合并 Redis author outbox。
-	ListFollowingPullAuthorIDs(ctx context.Context, viewerID int64) ([]int64, error)
+	// ListFollowingAuthors 同一次读取供收件箱校验和发件箱拉取使用。
+	ListFollowingAuthors(ctx context.Context, viewerID int64) ([]FollowingAuthor, error)
 	// BatchGetFeedCards 批量读取视频卡片展示字段。
 	BatchGetFeedCards(ctx context.Context, videoIDs []int64) (map[int64]*FeedCard, error)
 	// BatchGetFeedStats 批量读取视频互动计数。
 	BatchGetFeedStats(ctx context.Context, videoIDs []int64) (map[int64]*FeedStat, error)
 	// BatchGetViewerActionStates 批量读取当前用户对视频的点赞和收藏状态。
 	BatchGetViewerActionStates(ctx context.Context, viewerID int64, videoIDs []int64) (map[int64]*ViewerActionState, error)
+}
+
+type FollowingAuthor struct {
+	AuthorID int64
+	Pull     bool
 }

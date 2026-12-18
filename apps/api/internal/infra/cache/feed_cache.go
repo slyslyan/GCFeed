@@ -6,10 +6,12 @@ import (
 	domainfeed "GCFeed/internal/domain/feed"
 	domaininteraction "GCFeed/internal/domain/interaction"
 	inframetrics "GCFeed/internal/infra/metrics"
+	"cmp"
 	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -132,38 +134,45 @@ func (c *FeedCache) SetCards(ctx context.Context, cards map[int64]*domainfeed.Fe
 	return err
 }
 
-// MarkVideoDeleted 把已删除视频写入 Redis 删除标记集合,Feed 组装时按标记过滤,
-// 关闭软删后卡片缓存残留窗口。标记是尽力而为的缓存写,失败不影响删除本身。
-// 注意: 若未来增加"恢复发布"流程,恢复时必须 SREM 移出标记,否则恢复后仍被过滤。
+func deletedVideoKey(videoID int64) string {
+	return "video:deleted:v2:" + strconv.FormatInt(videoID, 10)
+}
+
+// 不同视频的删除标记独立过期，避免连续删除时旧集合永久续期。
 func (c *FeedCache) MarkVideoDeleted(ctx context.Context, videoID int64) error {
 	if videoID <= 0 {
 		return nil
 	}
-	pipe := c.client.Pipeline()
-	pipe.SAdd(ctx, deletedVideoSetKey, videoID)
-	pipe.Expire(ctx, deletedVideoSetKey, deletedVideoMarkerTTL)
-	_, err := pipe.Exec(ctx)
+	_, err := c.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Set(ctx, deletedVideoKey(videoID), 1, deletedVideoMarkerTTL)
+		pipe.Del(ctx, feedCardKey(videoID))
+		return nil
+	})
 	inframetrics.ObserveCacheWrite("deleted_video", 1, err)
 	return err
 }
 
-// FilterDeletedVideos 批量检查 videoIDs 中哪些命中了删除标记集合。
+// 滚动升级期间一次往返同时读取独立标记和旧集合。新版不再续期旧集合。
 func (c *FeedCache) FilterDeletedVideos(ctx context.Context, videoIDs []int64) (map[int64]bool, error) {
 	deleted := map[int64]bool{}
 	if len(videoIDs) == 0 {
 		return deleted, nil
 	}
-	members := make([]interface{}, 0, len(videoIDs))
-	for _, videoID := range videoIDs {
-		members = append(members, videoID)
+	keys := make([]string, len(videoIDs))
+	members := make([]any, len(videoIDs))
+	for i, id := range videoIDs {
+		keys[i] = deletedVideoKey(id)
+		members[i] = id
 	}
-	flags, err := c.client.SMIsMember(ctx, deletedVideoSetKey, members...).Result()
-	if err != nil {
+	pipe := c.client.Pipeline()
+	markers := pipe.MGet(ctx, keys...)
+	legacy := pipe.SMIsMember(ctx, deletedVideoSetKey, members...)
+	if _, err := pipe.Exec(ctx); err != nil {
 		inframetrics.ObserveCacheRead("deleted_video", len(videoIDs), 0, err)
 		return nil, err
 	}
-	for index, flag := range flags {
-		if flag {
+	for index, marker := range markers.Val() {
+		if marker != nil || legacy.Val()[index] {
 			deleted[videoIDs[index]] = true
 		}
 	}
@@ -297,51 +306,63 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 	}
 
 	pipe := c.client.Pipeline()
-	cardinalityCommands := make([]*redis.IntCmd, 0, len(keys))
-	rangeCommands := make([]*redis.StringSliceCmd, 0, len(keys))
-	minScore := "-inf"
+	// 旧索引的 score 只能区分整秒，低六位 ID 不能用于精确排序或排除页尾。
+	// 多看两条，识别同秒记录是否被截断。通常只需一轮 Redis 读取。
 	maxScore := "+inf"
 	if cursor != nil {
-		maxScore = fmt.Sprintf("(%f", followingIndexScore(cursor.PublishedAt, cursor.VideoID))
+		maxScore = fmt.Sprintf("(%d", (cursor.PublishedAt.Unix()+1)*1000000)
 	}
-	for _, key := range keys {
-		cardinalityCommands = append(cardinalityCommands, pipe.ZCard(ctx, key))
-		rangeCommands = append(rangeCommands, pipe.ZRevRangeByScore(ctx, key, &redis.ZRangeBy{
-			Min:   minScore,
-			Max:   maxScore,
-			Count: int64(limit),
-		}))
+	sizes := make([]*redis.IntCmd, len(keys))
+	ranges := make([]*redis.ZSliceCmd, len(keys))
+	for i, key := range keys {
+		sizes[i] = pipe.ZCard(ctx, key)
+		ranges[i] = pipe.ZRevRangeByScoreWithScores(ctx, key, &redis.ZRangeBy{Min: "-inf", Max: maxScore, Count: int64(limit + 2)})
 	}
-	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, false, err
 	}
-
-	hasIndex := false
-	for _, cmd := range cardinalityCommands {
-		count, err := cmd.Result()
-		if err != nil && err != redis.Nil {
-			return nil, false, err
+	// 如果游标所在秒有多条记录，过滤后可能不足一页；页尾同秒也可能有更靠前的未读记录。
+	// 仅对这类源补读。收件箱和发件箱分别最多保留 1000 和 500 条。
+	for i, cmd := range ranges {
+		rows := cmd.Val()
+		if len(rows) < limit+2 {
+			continue
 		}
-		if count > 0 {
-			hasIndex = true
-			break
+		second := func(j int) int64 { return int64(rows[j].Score) / 1000000 }
+		if (cursor != nil && second(1) == cursor.PublishedAt.Unix()) || second(limit) == second(limit+1) {
+			ranges[i] = pipe.ZRevRangeByScoreWithScores(ctx, keys[i], &redis.ZRangeBy{Min: "-inf", Max: maxScore})
 		}
 	}
-	if !hasIndex {
-		return nil, false, nil
-	}
-
-	// 每源已按 score 降序返回,交给 K 路归并合并取前 limit 条。
-	streams := make([][]string, len(rangeCommands))
-	for i, cmd := range rangeCommands {
-		members, err := cmd.Result()
-		if err != nil && err != redis.Nil {
+	if pipe.Len() > 0 {
+		if _, err := pipe.Exec(ctx); err != nil {
 			return nil, false, err
 		}
-		streams[i] = members
+	}
+	streams := make([][]*domainfeed.FeedPageItem, len(keys))
+	for i, cmd := range ranges {
+		for _, row := range cmd.Val() {
+			member, ok := row.Member.(string)
+			if !ok {
+				return nil, false, nil
+			}
+			item, ok := feedPageItemFromFollowingMember(member)
+			if !ok {
+				return nil, false, nil
+			}
+			if cursor != nil && (item.PublishedAt.After(cursor.PublishedAt) || item.PublishedAt.Equal(cursor.PublishedAt) && item.VideoID >= cursor.VideoID) {
+				continue
+			}
+			streams[i] = append(streams[i], item)
+		}
+		slices.SortFunc(streams[i], compareFollowing)
 	}
 	items := mergeFollowingIndexes(streams, authorIDs, limit)
-	return items, true, nil
+	for _, size := range sizes {
+		if size.Val() > 0 {
+			return items, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // 同一分钟内的刷新复用窗口聚合结果。增量与分钟桶一起更新，避免首次聚合时漏算或重复计分。
@@ -607,18 +628,24 @@ func int64Set(values []int64) map[int64]struct{} {
 
 // followingMergeEntry 是 K 路归并的堆元素:一个数据源当前暴露的头部条目。
 type followingMergeEntry struct {
-	score  float64
 	srcIdx int
 	item   *domainfeed.FeedPageItem
 }
 
-// followingMergeHeap 是最大堆:score 大的优先弹出;同 score 时 inbox(下标 0)优先。
+// 与 MySQL 的 published_at DESC, id DESC 保持一致。
+func compareFollowing(a, b *domainfeed.FeedPageItem) int {
+	if n := b.PublishedAt.Compare(a.PublishedAt); n != 0 {
+		return n
+	}
+	return cmp.Compare(b.VideoID, a.VideoID)
+}
+
 type followingMergeHeap []*followingMergeEntry
 
 func (h followingMergeHeap) Len() int { return len(h) }
 func (h followingMergeHeap) Less(i, j int) bool {
-	if h[i].score != h[j].score {
-		return h[i].score > h[j].score
+	if n := compareFollowing(h[i].item, h[j].item); n != 0 {
+		return n < 0
 	}
 	return h[i].srcIdx < h[j].srcIdx
 }
@@ -632,10 +659,8 @@ func (h *followingMergeHeap) Pop() any {
 	return entry
 }
 
-// mergeFollowingIndexes 对多个已按 score 降序排列的成员流做 K 路归并,
-// 返回按 score 降序的前 limit 条:同一视频(VideoID)只保留第一条(源下标小的优先),
-// outbox(下标 > 0)条目校验作者仍在关注列表,取满 limit 即提前终止。
-func mergeFollowingIndexes(streams [][]string, authorIDs []int64, limit int) []*domainfeed.FeedPageItem {
+// 多路归并，同一视频优先保留收件箱中的副本。
+func mergeFollowingIndexes(streams [][]*domainfeed.FeedPageItem, authorIDs []int64, limit int) []*domainfeed.FeedPageItem {
 	if limit <= 0 {
 		return nil
 	}
@@ -644,23 +669,16 @@ func mergeFollowingIndexes(streams [][]string, authorIDs []int64, limit int) []*
 	h := &followingMergeHeap{}
 	heap.Init(h)
 
-	// next 从 srcIdx 源取下一条有效条目入堆:跳过解析失败、作者不在关注列表(outbox)的。
 	next := func(srcIdx int) {
-		members := streams[srcIdx]
-		for pos[srcIdx] < len(members) {
-			member := members[pos[srcIdx]]
+		for pos[srcIdx] < len(streams[srcIdx]) {
+			item := streams[srcIdx][pos[srcIdx]]
 			pos[srcIdx]++
-			item, ok := feedPageItemFromFollowingMember(member)
-			if !ok {
-				continue
-			}
 			if srcIdx > 0 && item.AuthorID > 0 {
 				if _, followed := allowed[item.AuthorID]; !followed {
 					continue
 				}
 			}
 			heap.Push(h, &followingMergeEntry{
-				score:  followingIndexScore(item.PublishedAt, item.VideoID),
 				srcIdx: srcIdx,
 				item:   item,
 			})

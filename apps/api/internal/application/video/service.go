@@ -102,7 +102,9 @@ func (s *Service) publishCreatedVideo(ctx context.Context, video *domainvideo.Vi
 	if event == nil {
 		return
 	}
-	_ = s.publisher.PublishVideoPublished(ctx, event)
+	if err := s.publisher.PublishVideoPublished(ctx, event); err != nil {
+		log.Printf("publish video %d failed: %v", video.ID, err)
+	}
 }
 
 // Get 只返回已发布视频，删除或下线的视频在公开详情里表现为找不到。
@@ -165,16 +167,15 @@ func (s *Service) Delete(ctx context.Context, authorID, videoID int64) error {
 	if err := video.DeleteBy(authorID); err != nil {
 		return err
 	}
-	if alreadyDeleted {
-		return nil
-	}
-	if err := s.repo.UpdateStatus(ctx, video); err != nil {
-		if errors.Is(err, domainvideo.ErrVideoNotFound) {
-			return domainvideo.ErrVideoNotFound
+	if !alreadyDeleted {
+		if err := s.repo.UpdateStatus(ctx, video); err != nil {
+			if errors.Is(err, domainvideo.ErrVideoNotFound) {
+				return domainvideo.ErrVideoNotFound
+			}
+			return ErrUpdateVideoFailed
 		}
-		return ErrUpdateVideoFailed
 	}
-	// 写删除标记是尽力而为的缓存事件:失败只记日志,删除以 DB 为准,不阻塞接口。
+	// 首次标记可能失败，作者重试时仍补写标记，不重复更新数据库。
 	if s.marker != nil {
 		if err := s.marker.MarkVideoDeleted(ctx, videoID); err != nil {
 			log.Printf("mark video %d deleted failed: %v", videoID, err)

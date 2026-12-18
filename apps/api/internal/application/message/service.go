@@ -196,3 +196,20 @@ func encodeCursor(cursor *domainmessage.Cursor) string {
 	}
 	return base64.RawURLEncoding.EncodeToString(content)
 }
+
+// MessageWriter 为互动与关注业务适配站内通知。
+type MessageWriter struct {
+	service *Service
+}
+
+func NewMessageWriter(service *Service) *MessageWriter {
+	return &MessageWriter{service: service}
+}
+
+func (w *MessageWriter) CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error) {
+	return w.service.CreateFromEvent(ctx, userID, messageType, title, content, eventID, idempotencyKey)
+}
+
+func (w *MessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error) {
+	return w.service.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, idempotencyKey, actorID, actorNickname, actorAvatarURL)
+}

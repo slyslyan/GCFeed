@@ -4,6 +4,7 @@ import (
 	domainfeed "GCFeed/internal/domain/feed"
 	inframetrics "GCFeed/internal/infra/metrics"
 	"context"
+	"log"
 	"time"
 )
 
@@ -120,8 +121,11 @@ func (w *FanoutWorker) HandleVideoPublished(ctx context.Context, event *Publishe
 	if event == nil || event.VideoID <= 0 || event.AuthorID <= 0 {
 		return nil
 	}
-	if err = w.preheat(ctx, event); err != nil {
-		return err
+	if err := w.preheat(ctx, event); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("preheat video %d failed, continuing fanout: %v", event.VideoID, err)
 	}
 	if w.repo == nil || w.index == nil {
 		return nil

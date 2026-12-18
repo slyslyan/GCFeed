@@ -1,12 +1,11 @@
 package applicationvideo
 
 import (
-	domainvideo "GCFeed/internal/domain/video"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
+
+	domainvideo "GCFeed/internal/domain/video"
 )
 
 type PublishedEvent struct {
@@ -26,7 +25,7 @@ func NewPublishedEvent(video *domainvideo.Video) *PublishedEvent {
 		return nil
 	}
 	return &PublishedEvent{
-		EventID:     newEventID(),
+		EventID:     fmt.Sprintf("video:%d", video.ID),
 		VideoID:     video.ID,
 		AuthorID:    video.AuthorID,
 		Title:       strings.TrimSpace(video.Title),
@@ -36,12 +35,4 @@ func NewPublishedEvent(video *domainvideo.Video) *PublishedEvent {
 		PublishedAt: video.PublishedAt.UTC(),
 		OccurredAt:  time.Now().UTC(),
 	}
-}
-
-func newEventID() string {
-	content := make([]byte, 12)
-	if _, err := rand.Read(content); err == nil {
-		return hex.EncodeToString(content)
-	}
-	return fmt.Sprintf("%d", time.Now().UnixNano())
 }

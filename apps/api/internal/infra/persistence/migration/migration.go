@@ -36,6 +36,7 @@ func autoMigrateModels(db *gorm.DB) error {
 			&infraembedding.VideoEmbeddingModel{},
 			&infravideo.VideoModel{},
 			&infravideo.VideoStatModel{},
+			&infravideo.PendingPublication{},
 			&infrafeed.InboxModel{},
 			&infraexposure.ViewEventModel{},
 			&infraexposure.ExposureModel{},

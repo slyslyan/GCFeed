@@ -65,7 +65,8 @@ func NewPublished(authorID int64, title, description, mediaURL, coverURL, idempo
 		return nil, ErrIdempotencyKeyTooLong
 	}
 
-	now := time.Now()
+	// 与 MySQL DATETIME(3) 一致，否则重投/回填会写出不同的 ZSet 成员。
+	now := time.Now().Truncate(time.Millisecond)
 	// 新建视频直接进入 Published 状态，同时记录发布时间用于 Feed 排序。
 	return &Video{
 		AuthorID:       authorID,

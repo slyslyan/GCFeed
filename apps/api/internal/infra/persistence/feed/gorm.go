@@ -132,17 +132,14 @@ func (r *Repository) ListFollowingPage(ctx context.Context, viewerID int64, curs
 	return feedPageItemsFromModels(models), nil
 }
 
-func (r *Repository) ListFollowingPullAuthorIDs(ctx context.Context, viewerID int64) ([]int64, error) {
-	var authorIDs []int64
-	err := r.db.WithContext(ctx).
-		Table("user_follow AS f").
-		Select("f.target_user_id").
-		Joins("JOIN user_relation_stat AS rs ON rs.user_id = f.target_user_id").
-		Where("f.user_id = ? AND f.status = ? AND rs.follower_count >= ?", viewerID, domainrelation.FollowStatusActive, domainfeed.BigCreatorFollowerThreshold).
-		Order("f.target_user_id ASC").
-		Scan(&authorIDs).
-		Error
-	return authorIDs, err
+func (r *Repository) ListFollowingAuthors(ctx context.Context, viewerID int64) ([]domainfeed.FollowingAuthor, error) {
+	var authors []domainfeed.FollowingAuthor
+	err := r.db.WithContext(ctx).Table("user_follow AS f").
+		Select("f.target_user_id AS author_id, COALESCE(rs.follower_count, 0) >= ? AS pull", domainfeed.BigCreatorFollowerThreshold).
+		Joins("LEFT JOIN user_relation_stat AS rs ON rs.user_id = f.target_user_id").
+		Where("f.user_id = ? AND f.status = ?", viewerID, domainrelation.FollowStatusActive).
+		Scan(&authors).Error
+	return authors, err
 }
 
 func (r *Repository) CountFollowers(ctx context.Context, authorID int64) (int, error) {

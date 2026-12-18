@@ -417,21 +417,14 @@ func (r *memoryFeedRepo) ListFollowingPage(ctx context.Context, viewerID int64, 
 	return items[:limit], nil
 }
 
-func (r *memoryFeedRepo) ListFollowingPullAuthorIDs(ctx context.Context, viewerID int64) ([]int64, error) {
+func (r *memoryFeedRepo) ListFollowingAuthors(ctx context.Context, viewerID int64) ([]domainfeed.FollowingAuthor, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.followingPullAuthorCalls++
-
-	authors := make([]int64, 0, len(r.following[viewerID]))
-	for authorID := range r.following[viewerID] {
-		if r.followerCounts[authorID] < domainfeed.BigCreatorFollowerThreshold {
-			continue
-		}
-		authors = append(authors, authorID)
+	var authors []domainfeed.FollowingAuthor
+	for id := range r.following[viewerID] {
+		authors = append(authors, domainfeed.FollowingAuthor{AuthorID: id, Pull: r.followerCounts[id] >= domainfeed.BigCreatorFollowerThreshold})
 	}
-	sort.Slice(authors, func(i, j int) bool {
-		return authors[i] < authors[j]
-	})
 	return authors, nil
 }
 
@@ -621,14 +614,17 @@ func TestFollowingFeedUsesRedisIndex(t *testing.T) {
 	cache := newMemoryFeedCache()
 	cache.AddInboxItemsForTest([]int64{42}, &domainfeed.FeedPageItem{
 		VideoID:     2,
+		AuthorID:    200,
 		PublishedAt: seedFollowingFeedItems()[1].PublishedAt,
 	})
 	cache.AddAuthorOutboxItemForTest(100, &domainfeed.FeedPageItem{
 		VideoID:     4,
+		AuthorID:    100,
 		PublishedAt: seedFollowingFeedItems()[3].PublishedAt,
 	})
 	cache.AddAuthorOutboxItemForTest(100, &domainfeed.FeedPageItem{
 		VideoID:     1,
+		AuthorID:    100,
 		PublishedAt: seedFollowingFeedItems()[0].PublishedAt,
 	})
 

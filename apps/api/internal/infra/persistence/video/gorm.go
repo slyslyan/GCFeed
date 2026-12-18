@@ -11,7 +11,8 @@ import (
 )
 
 type Repository struct {
-	db *gorm.DB
+	db     *gorm.DB
+	outbox bool
 }
 
 // videoWithStatModel 承接 video 与 video_stat 联表查询结果。
@@ -79,6 +80,9 @@ func (r *Repository) Save(ctx context.Context, video *domainvideo.Video) error {
 		}
 		if err := tx.Create(&stat).Error; err != nil {
 			return err
+		}
+		if r.outbox {
+			return tx.Model(&PendingPublication{}).Create(map[string]any{"video_id": model.ID, "retry_at": gorm.Expr(nextRetry)}).Error
 		}
 		return nil
 	})

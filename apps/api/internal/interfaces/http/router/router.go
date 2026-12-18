@@ -119,11 +119,12 @@ func Register(g *gin.Engine, cfg *infraconfig.Config, db *sql.DB) error {
 	playbackService := applicationplayback.New(playbackRepo)
 	playbackHandler := interfaceshttpplayback.New(playbackService)
 	if cfg.RabbitMQ.URL != "" {
+		videoRepo = infravideo.NewWithOutbox(gormDB)
 		rabbitMQ, err = inframq.NewRabbitMQ(cfg.RabbitMQ)
 		if err != nil {
 			log.Printf("rabbitmq disabled: %v", err)
 		} else {
-			videoOptions = append(videoOptions, applicationvideo.WithPublishedEventPublisher(rabbitMQ))
+			videoOptions = append(videoOptions, applicationvideo.WithPublishedEventPublisher(applicationvideo.NewPublicationRelay(videoRepo, rabbitMQ)))
 			exposureOptions = append(exposureOptions, applicationexposure.WithViewEventPublisher(rabbitMQ))
 		}
 	}
@@ -134,7 +135,7 @@ func Register(g *gin.Engine, cfg *infraconfig.Config, db *sql.DB) error {
 		}
 		interactionOptions = append(interactionOptions, applicationinteraction.WithAsyncActionPipeline(feedCache, publisher))
 	}
-	messageWriter := NewMessageWriter(messageService)
+	messageWriter := applicationmessage.NewMessageWriter(messageService)
 	interactionOptions = append(interactionOptions, applicationinteraction.WithMessageWriter(messageWriter))
 	relationOptions := []applicationrelation.Option{applicationrelation.WithMessageWriter(messageWriter)}
 	videoService := applicationvideo.New(videoRepo, videoOptions...)
@@ -218,22 +219,6 @@ func Register(g *gin.Engine, cfg *infraconfig.Config, db *sql.DB) error {
 	internal.POST("/playback-qos-reports", interfaceshttpmiddleware.NewInternalTokenAuth(cfg.Internal.Token), playbackHandler.CreateInternalQoSReport)
 
 	return nil
-}
-
-type MessageWriter struct {
-	service *applicationmessage.Service
-}
-
-func NewMessageWriter(service *applicationmessage.Service) *MessageWriter {
-	return &MessageWriter{service: service}
-}
-
-func (w *MessageWriter) CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error) {
-	return w.service.CreateFromEvent(ctx, userID, messageType, title, content, eventID, idempotencyKey)
-}
-
-func (w *MessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error) {
-	return w.service.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, idempotencyKey, actorID, actorNickname, actorAvatarURL)
 }
 
 type FollowFeedBackfiller struct {

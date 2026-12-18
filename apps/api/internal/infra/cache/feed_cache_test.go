@@ -20,7 +20,15 @@ func followingTestMember(videoID, authorID int64, publishedAt time.Time) string 
 }
 
 func followingTestStreamItems(streams [][]string, authorIDs []int64, limit int) []*domainfeed.FeedPageItem {
-	return mergeFollowingIndexes(streams, authorIDs, limit)
+	parsed := make([][]*domainfeed.FeedPageItem, len(streams))
+	for i, rows := range streams {
+		for _, row := range rows {
+			if item, ok := feedPageItemFromFollowingMember(row); ok {
+				parsed[i] = append(parsed[i], item)
+			}
+		}
+	}
+	return mergeFollowingIndexes(parsed, authorIDs, limit)
 }
 
 func followingTestVideoIDs(items []*domainfeed.FeedPageItem) []int64 {
@@ -32,7 +40,7 @@ func followingTestVideoIDs(items []*domainfeed.FeedPageItem) []int64 {
 }
 
 func TestMergeFollowingIndexes(t *testing.T) {
-	// 每个源必须已按 score 降序(Redis ZRevRangeByScore 的返回顺序)。
+	// 每个源已按完整发布时间、视频 ID 降序。
 	t1 := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
 	t2 := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
 	inbox := []string{

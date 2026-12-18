@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -84,14 +85,17 @@ type ActorMessageWriter interface {
 }
 
 type ActionChangedEvent struct {
-	Version        int64     `json:"version"`
-	EventID        string    `json:"event_id"`
-	UserID         int64     `json:"user_id"`
-	VideoID        int64     `json:"video_id"`
-	ActionType     string    `json:"action_type"`
-	Active         bool      `json:"active"`
-	IdempotencyKey string    `json:"idempotency_key"`
-	OccurredAt     time.Time `json:"occurred_at"`
+	// 旧生产端已经更新热度、通知。消费积压旧消息时只落库。
+	EffectsOnCommit bool      `json:"effects_on_commit,omitempty"`
+	Redelivered     bool      `json:"-"`
+	Version         int64     `json:"version"`
+	EventID         string    `json:"event_id"`
+	UserID          int64     `json:"user_id"`
+	VideoID         int64     `json:"video_id"`
+	ActionType      string    `json:"action_type"`
+	Active          bool      `json:"active"`
+	IdempotencyKey  string    `json:"idempotency_key"`
+	OccurredAt      time.Time `json:"occurred_at"`
 }
 
 type ActionResult struct {
@@ -333,7 +337,9 @@ func (s *Service) setAction(ctx context.Context, userID int64, videoID int64, ac
 	} else {
 		result.FavoriteCount = count
 	}
-	s.recordActionChange(ctx, userID, result, delta)
+	if err := s.recordActionChange(ctx, action, delta, time.Now()); err != nil {
+		log.Printf("record like notification failed: %v", err)
+	}
 	return result, nil
 }
 
@@ -344,9 +350,10 @@ func (s *Service) publishAction(ctx context.Context, userID int64, state *Action
 	}
 	event := NewActionChangedEvent(userID, state.VideoID, state.ActionType, state.Active, state.IdempotencyKey)
 	event.Version = state.Version
+	event.EffectsOnCommit = true
 	if err := s.actionPublisher.PublishActionChanged(ctx, event); err != nil {
 		// 发布超时也可能已入队，不能生成新版本或用客户端原始参数覆盖 Lua 判定的状态。
-		action, count, _, writeErr := s.repo.SetAction(ctx, userID, state.VideoID, state.ActionType, state.Active, state.IdempotencyKey, state.Version)
+		action, count, delta, writeErr := s.repo.SetAction(ctx, userID, state.VideoID, state.ActionType, state.Active, state.IdempotencyKey, state.Version)
 		_ = s.actionStateStore.ClearAction(ctx, event)
 		if writeErr != nil {
 			return nil, actionWriteError(writeErr)
@@ -357,14 +364,13 @@ func (s *Service) publishAction(ctx context.Context, userID int64, state *Action
 		} else {
 			result.FavoriteCount = count
 		}
-		// 等待确认期间可能已有更新的请求落库，旧请求不能再触发热度和通知。
-		if action.Version > state.Version || result.Active != state.Active {
-			return result, nil
+		// ACK 丢失时消息也可能已被消费，只有真正修改数据库的一方产生增量。
+		if err := s.recordActionChange(ctx, action, delta, event.OccurredAt); err != nil {
+			log.Printf("record like notification failed: %v", err)
 		}
 	} else {
 		_ = s.actionStateStore.MarkActionPublished(ctx, event)
 	}
-	s.recordActionChange(ctx, userID, result, state.Delta)
 	return result, nil
 }
 
@@ -375,18 +381,26 @@ func actionWriteError(err error) error {
 	return ErrUpdateInteractionFailed
 }
 
-func (s *Service) recordActionChange(ctx context.Context, userID int64, result *ActionResult, delta int) {
+func (s *Service) recordActionChange(ctx context.Context, action *domaininteraction.Action, delta int, at time.Time) error {
 	if delta == 0 {
-		return
+		return nil
 	}
-	s.recordActionHotScore(ctx, result.VideoID, result.ActionType, delta)
-	if result.ActionType == domaininteraction.ActionTypeLike && result.Active && delta > 0 {
-		s.notifyLike(ctx, &domaininteraction.Action{UserID: userID, VideoID: result.VideoID, ActionType: result.ActionType, Status: domaininteraction.ActionStatusActive})
+	if s.hotScoreRecorder != nil {
+		weight := hotScoreFavoriteWeight
+		if action.ActionType == domaininteraction.ActionTypeLike {
+			weight = hotScoreLikeWeight
+		}
+		if at.IsZero() {
+			at = time.Now()
+		}
+		if err := s.hotScoreRecorder.AddHotScore(ctx, action.VideoID, weight*delta, at); err != nil {
+			log.Printf("record action hot score failed: %v", err)
+		}
 	}
-}
-
-func (s *Service) recordActionHotScore(ctx context.Context, videoID int64, actionType string, delta int) {
-	recordActionHotScore(ctx, s.hotScoreRecorder, videoID, actionType, delta)
+	if action.ActionType == domaininteraction.ActionTypeLike && delta > 0 {
+		return s.notifyLike(ctx, action)
+	}
+	return nil
 }
 
 func (s *Service) recordHotScore(ctx context.Context, videoID int64, scoreDelta int) {
@@ -398,14 +412,6 @@ func (s *Service) syncCommentCount(ctx context.Context, videoID int64, commentCo
 		return
 	}
 	_ = s.statCache.SetCommentCount(ctx, videoID, commentCount)
-}
-
-func recordActionHotScore(ctx context.Context, recorder HotScoreRecorder, videoID int64, actionType string, delta int) {
-	if actionType == domaininteraction.ActionTypeLike {
-		recordHotScore(ctx, recorder, videoID, delta*hotScoreLikeWeight)
-		return
-	}
-	recordHotScore(ctx, recorder, videoID, delta*hotScoreFavoriteWeight)
 }
 
 func recordHotScore(ctx context.Context, recorder HotScoreRecorder, videoID int64, scoreDelta int) {
@@ -427,16 +433,19 @@ func NewActionChangedEvent(userID int64, videoID int64, actionType string, activ
 	}
 }
 
-func (s *Service) notifyLike(ctx context.Context, action *domaininteraction.Action) {
+func (s *Service) notifyLike(ctx context.Context, action *domaininteraction.Action) error {
 	if s.messageWriter == nil || action == nil {
-		return
+		return nil
 	}
 	authorID, err := s.repo.GetVideoAuthorID(ctx, action.VideoID)
-	if err != nil || authorID == action.UserID {
-		return
+	if errors.Is(err, domaininteraction.ErrVideoNotFound) || authorID == action.UserID {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	eventID := fmt.Sprintf("interaction:like:%d:%d", action.VideoID, action.UserID)
-	s.createInteractionMessage(ctx, authorID, domainmessage.TypeLike, "收到点赞", "点赞了你的视频", eventID, action.UserID)
+	return s.createInteractionMessage(ctx, authorID, domainmessage.TypeLike, "收到点赞", "点赞了你的视频", eventID, action.UserID)
 }
 
 func (s *Service) notifyComment(ctx context.Context, comment *domaininteraction.Comment) {
@@ -451,7 +460,7 @@ func (s *Service) notifyComment(ctx context.Context, comment *domaininteraction.
 	s.createInteractionMessage(ctx, authorID, domainmessage.TypeComment, "收到评论", comment.Content, eventID, comment.UserID)
 }
 
-func (s *Service) createInteractionMessage(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, actorID int64) {
+func (s *Service) createInteractionMessage(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, actorID int64) error {
 	actor, _ := s.repo.GetUserProfile(ctx, actorID)
 	if writer, ok := s.messageWriter.(ActorMessageWriter); ok {
 		actorNickname := ""
@@ -460,14 +469,15 @@ func (s *Service) createInteractionMessage(ctx context.Context, userID int64, me
 			actorNickname = actor.Nickname
 			actorAvatarURL = actor.AvatarURL
 		}
-		_, _ = writer.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, eventID, actorID, actorNickname, actorAvatarURL)
-		return
+		_, err := writer.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, eventID, actorID, actorNickname, actorAvatarURL)
+		return err
 	}
 	actorName := fmt.Sprintf("用户 %d", actorID)
 	if actor != nil && actor.Nickname != "" {
 		actorName = actor.Nickname
 	}
-	_, _ = s.messageWriter.CreateFromEvent(ctx, userID, messageType, title, fmt.Sprintf("%s %s", actorName, content), eventID, eventID)
+	_, err := s.messageWriter.CreateFromEvent(ctx, userID, messageType, title, fmt.Sprintf("%s %s", actorName, content), eventID, eventID)
+	return err
 }
 
 func newEventID() string {

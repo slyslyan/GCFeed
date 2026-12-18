@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	applicationinteraction "GCFeed/internal/application/interaction"
+	applicationmessage "GCFeed/internal/application/message"
 	applicationvideo "GCFeed/internal/application/video"
 	infracache "GCFeed/internal/infra/cache"
 	infraconfig "GCFeed/internal/infra/config"
@@ -16,7 +17,9 @@ import (
 	inframq "GCFeed/internal/infra/mq"
 	infrafeed "GCFeed/internal/infra/persistence/feed"
 	infrainteraction "GCFeed/internal/infra/persistence/interaction"
+	inframessage "GCFeed/internal/infra/persistence/message"
 	migration "GCFeed/internal/infra/persistence/migration"
+	infravideo "GCFeed/internal/infra/persistence/video"
 
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -68,7 +71,13 @@ func main() {
 		log.Fatalf("start workers failed: %v", err)
 	}
 	log.Println("gcfeed worker is running")
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-rabbitMQ.ConsumerStopped():
+		if ctx.Err() == nil {
+			log.Fatal("RabbitMQ consumer stopped unexpectedly")
+		}
+	}
 	log.Println("gcfeed worker stopped")
 }
 
@@ -77,7 +86,9 @@ func startWorkers(ctx context.Context, cfg *infraconfig.Config, gormDB *gorm.DB,
 	feedCache := infracache.NewFeedCache(redisClient)
 
 	interactionRepo := infrainteraction.New(gormDB)
-	actionWorker := applicationinteraction.NewActionWorker(interactionRepo, rabbitMQ, feedCache)
+	messageWriter := applicationmessage.NewMessageWriter(applicationmessage.New(inframessage.New(gormDB)))
+	actionWorker := applicationinteraction.NewActionWorker(interactionRepo, rabbitMQ, feedCache,
+		applicationinteraction.WithHotScoreRecorder(feedCache), applicationinteraction.WithMessageWriter(messageWriter))
 	if err := actionWorker.Start(ctx); err != nil {
 		return err
 	}
@@ -85,7 +96,11 @@ func startWorkers(ctx context.Context, cfg *infraconfig.Config, gormDB *gorm.DB,
 	feedRepo := infrafeed.New(gormDB)
 	feedPreheater := applicationvideo.NewFeedPreheater(feedRepo, feedCache)
 	fanoutWorker := applicationvideo.NewFanoutWorker(feedRepo, rabbitMQ, feedCache, feedPreheater)
-	return fanoutWorker.Start(ctx)
+	if err := fanoutWorker.Start(ctx); err != nil {
+		return err
+	}
+	go applicationvideo.NewPublicationRelay(infravideo.NewWithOutbox(gormDB), rabbitMQ).Run(ctx)
+	return nil
 }
 
 func closeSQL(db *sql.DB) {

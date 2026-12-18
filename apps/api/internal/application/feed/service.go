@@ -128,7 +128,7 @@ type timelineCursorPayload struct {
 }
 
 type hotCursorPayload struct {
-	HotScore    int    `json:"hot_score,omitempty"`
+	HotScore    *int   `json:"hot_score,omitempty"`
 	PublishedAt string `json:"published_at,omitempty"`
 	VideoID     int64  `json:"video_id,omitempty"`
 	SnapshotID  string `json:"snapshot_id,omitempty"`
@@ -211,6 +211,16 @@ func (s *Service) GetFeed(ctx context.Context, req FeedRequest) (*FeedResult, er
 		return nil, domainfeed.ErrUnsupportedScene
 	}
 	result, err := strategy.List(ctx, req)
+	// 首屏命中已全部删除的缓存页时，客户端还没有可滚动的卡片。限制追页次数，避免坏缓存放大流量。
+	if req.Cursor == "" {
+		for retry := 0; retry < 3 && err == nil && result != nil && len(result.Items) == 0 && result.HasMore; retry++ {
+			if result.NextCursor == "" || result.NextCursor == req.Cursor || ctx.Err() != nil {
+				break
+			}
+			req.Cursor = result.NextCursor
+			result, err = strategy.List(ctx, req)
+		}
+	}
 	itemCount := 0
 	if result != nil {
 		itemCount = len(result.Items)
@@ -251,7 +261,7 @@ func (s *TimelineStrategy) List(ctx context.Context, req FeedRequest) (*FeedResu
 	}
 	limit := normalizeLimit(req.Limit)
 
-	page, err := loadFeedPage(ctx, s.cache, s.scene, req.Cursor, limit, s.firstPageTTL, s.pageTTL, &s.group, func() (*FeedPage, error) {
+	page, err := loadFeedPage(ctx, s.cache, s.scene, req.Cursor, limit, s.firstPageTTL, s.pageTTL, &s.group, func(ctx context.Context) (*FeedPage, error) {
 		return s.listPageFromRepo(ctx, parsedCursor, limit)
 	})
 	if err != nil {
@@ -312,18 +322,22 @@ func (s *HotStrategy) Scene() domainfeed.Scene {
 
 // List 读取热榜；Redis 场景使用最近一小时分钟桶，基础场景使用仓储累计热度。
 func (s *HotStrategy) List(ctx context.Context, req FeedRequest) (*FeedResult, error) {
-	parsedCursor, err := parseHotCursor(req.Cursor)
+	parsedCursor, err := parseHotCursor(req.Cursor, s.cache != nil)
 	if err != nil {
 		return nil, err
 	}
 	limit := normalizeLimit(req.Limit)
 
 	var page *FeedPage
-	if s.cache != nil {
+	if s.cache != nil && (parsedCursor == nil || parsedCursor.SnapshotID != "") {
 		page, err = s.listPageFromHotSnapshot(ctx, req, parsedCursor, limit)
+		// 只有首屏缓存故障可以换榜。续页沿用同一排序口径，绝不拿快照偏移量读累计榜。
+		if err != nil && parsedCursor == nil && ctx.Err() == nil {
+			page, err = s.listPageFromRepo(ctx, nil, limit)
+		}
 	} else {
 		if parsedCursor != nil && parsedCursor.SnapshotID != "" {
-			return nil, domainfeed.ErrInvalidCursor
+			return nil, domainfeed.ErrHotSnapshotExpired
 		}
 		page, err = s.listPageFromRepo(ctx, parsedCursor, limit)
 	}
@@ -474,16 +488,33 @@ func (s *FollowingStrategy) listPageFromRepo(ctx context.Context, viewerID int64
 
 func (s *FollowingStrategy) listFollowingItems(ctx context.Context, viewerID int64, parsedCursor *domainfeed.TimelineCursor, limit int) ([]*domainfeed.FeedPageItem, error) {
 	if s.followingIndex != nil {
-		authorIDs, err := s.repo.ListFollowingPullAuthorIDs(ctx, viewerID)
+		authors, err := s.repo.ListFollowingAuthors(ctx, viewerID)
 		if err != nil {
 			return nil, err
 		}
-		items, ok, err := s.followingIndex.ListFollowingIndexPage(ctx, viewerID, authorIDs, parsedCursor, limit)
-		if err != nil {
-			return nil, err
+		if len(authors) == 0 {
+			return nil, nil
 		}
-		if ok {
+		followed := make(map[int64]bool, len(authors))
+		var pullIDs []int64
+		for _, a := range authors {
+			followed[a.AuthorID] = true
+			if a.Pull {
+				pullIDs = append(pullIDs, a.AuthorID)
+			}
+		}
+		items, ok, err := s.followingIndex.ListFollowingIndexPage(ctx, viewerID, pullIDs, parsedCursor, limit)
+		// 索引故障、缺页或含已取关作者时，从原游标按有效关注关系重查。
+		if err == nil && ok && len(items) == limit {
+			for _, item := range items {
+				if !followed[item.AuthorID] {
+					return s.repo.ListFollowingPage(ctx, viewerID, parsedCursor, limit)
+				}
+			}
 			return items, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 	return s.repo.ListFollowingPage(ctx, viewerID, parsedCursor, limit)
@@ -593,9 +624,9 @@ func clientContextValue(context map[string]string, key string) string {
 	return context[key]
 }
 
-func loadFeedPage(ctx context.Context, cache FeedCache, scene domainfeed.Scene, cursor string, limit int, firstPageTTL time.Duration, pageTTL time.Duration, group *singleflight.Group, load func() (*FeedPage, error)) (*FeedPage, error) {
+func loadFeedPage(ctx context.Context, cache FeedCache, scene domainfeed.Scene, cursor string, limit int, firstPageTTL time.Duration, pageTTL time.Duration, group *singleflight.Group, load func(context.Context) (*FeedPage, error)) (*FeedPage, error) {
 	if cache == nil || group == nil {
-		return load()
+		return load(ctx)
 	}
 
 	cacheKey := feedPageCacheKey(scene, cursor, limit)
@@ -603,25 +634,32 @@ func loadFeedPage(ctx context.Context, cache FeedCache, scene domainfeed.Scene, 
 		return page, nil
 	}
 
-	value, err, _ := group.Do(cacheKey, func() (any, error) {
-		if page, ok, err := cache.GetPage(ctx, cacheKey); err == nil && ok {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := group.DoChan(cacheKey, func() (any, error) {
+		// 各调用方独立取消，共享查询使用独立、有限的超时。
+		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if page, ok, err := cache.GetPage(shared, cacheKey); err == nil && ok {
 			return page, nil
 		}
-		page, err := load()
+		page, err := load(shared)
 		if err != nil {
 			return nil, err
 		}
-		_ = cache.SetPage(ctx, cacheKey, page, feedPageCacheTTL(cursor, cacheKey, firstPageTTL, pageTTL))
+		_ = cache.SetPage(shared, cacheKey, page, feedPageCacheTTL(cursor, cacheKey, firstPageTTL, pageTTL))
 		return page, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*FeedPage), nil
 	}
-	page, ok := value.(*FeedPage)
-	if !ok {
-		return nil, ErrLoadFeedFailed
-	}
-	return page, nil
 }
 
 func assembleFeedItems(ctx context.Context, repo domainfeed.Repository, cache FeedCache, pageItems []*domainfeed.FeedPageItem, viewerID int64) ([]*domainfeed.FeedItem, error) {
@@ -631,9 +669,11 @@ func assembleFeedItems(ctx context.Context, repo domainfeed.Repository, cache Fe
 	}
 
 	// 删除标记过滤:软删后卡片缓存可能仍命中,按标记剔除已删视频。
-	// 读标记失败只降级跳过过滤(DB 状态过滤仍是兜底),与 GetCards 的错误降级语义一致。
+	// 无法验证删除标记时跳过旧卡片，回源只读取仍然公开的视频。
 	if cache != nil {
-		if deleted, err := cache.FilterDeletedVideos(ctx, videoIDs); err == nil && len(deleted) > 0 {
+		if deleted, err := cache.FilterDeletedVideos(ctx, videoIDs); err != nil {
+			cache = nil
+		} else if len(deleted) > 0 {
 			pageItems = excludePageItems(pageItems, deleted)
 			videoIDs = feedPageVideoIDs(pageItems)
 			if len(videoIDs) == 0 {
@@ -852,7 +892,7 @@ func parseTimelineCursor(raw string) (*domainfeed.TimelineCursor, error) {
 }
 
 // parseHotCursor 将客户端传回的热榜游标解析成领域游标。
-func parseHotCursor(raw string) (*domainfeed.HotCursor, error) {
+func parseHotCursor(raw string, cacheEnabled bool) (*domainfeed.HotCursor, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
@@ -873,7 +913,7 @@ func parseHotCursor(raw string) (*domainfeed.HotCursor, error) {
 
 	if payload.SnapshotID != "" || payload.Offset != 0 {
 		if len(payload.SnapshotID) != 32 || payload.Offset <= 0 || payload.Offset >= domainfeed.HotSnapshotSize ||
-			payload.PublishedAt != "" || payload.VideoID != 0 || payload.HotScore != 0 {
+			payload.PublishedAt != "" || payload.VideoID != 0 || payload.HotScore != nil {
 			return nil, domainfeed.ErrInvalidCursor
 		}
 		if _, err := hex.DecodeString(payload.SnapshotID); err != nil {
@@ -882,13 +922,20 @@ func parseHotCursor(raw string) (*domainfeed.HotCursor, error) {
 		return &domainfeed.HotCursor{SnapshotID: payload.SnapshotID, Offset: payload.Offset}, nil
 	}
 
+	if payload.HotScore == nil {
+		// 兼容此前未配置 Redis 时省略零分的累计榜游标。
+		if cacheEnabled {
+			return nil, domainfeed.ErrInvalidCursor
+		}
+		payload.HotScore = new(int)
+	}
 	publishedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.PublishedAt))
 	if err != nil || payload.VideoID <= 0 {
 		return nil, domainfeed.ErrInvalidCursor
 	}
 
 	return &domainfeed.HotCursor{
-		HotScore:    payload.HotScore,
+		HotScore:    *payload.HotScore,
 		PublishedAt: publishedAt,
 		VideoID:     payload.VideoID,
 	}, nil
@@ -922,7 +969,7 @@ func encodeHotCursor(cursor *domainfeed.HotCursor) string {
 	}
 
 	content, err := json.Marshal(hotCursorPayload{
-		HotScore:    cursor.HotScore,
+		HotScore:    &cursor.HotScore,
 		PublishedAt: cursor.PublishedAt.UTC().Format(time.RFC3339Nano),
 		VideoID:     cursor.VideoID,
 	})
