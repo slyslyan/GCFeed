@@ -13,16 +13,14 @@ type ActionEventConsumer interface {
 }
 
 type ActionWorker struct {
-	service  *Service
+	repo     domaininteraction.Repository
 	consumer ActionEventConsumer
-	cache    ActionCacheCleaner
 }
 
-func NewActionWorker(repo domaininteraction.Repository, consumer ActionEventConsumer, cache ActionCacheCleaner, options ...Option) *ActionWorker {
+func NewActionWorker(repo domaininteraction.Repository, consumer ActionEventConsumer) *ActionWorker {
 	return &ActionWorker{
-		service:  New(repo, options...),
+		repo:     repo,
 		consumer: consumer,
-		cache:    cache,
 	}
 }
 
@@ -44,29 +42,15 @@ func (w *ActionWorker) HandleActionChanged(ctx context.Context, event *ActionCha
 		return nil
 	}
 
-	// 兼容升级前已经入队的消息。新消息不使用事件时间与数据库更新时间比较。
-	version := event.Version
-	if version == 0 && !event.OccurredAt.IsZero() {
-		version = event.OccurredAt.UnixMicro()
-	}
-	if version <= 0 {
+	lastUpdated, lookupErr := w.repo.GetLastActionUpdateTime(ctx, event.UserID, event.VideoID, event.ActionType)
+	if lookupErr == nil && !lastUpdated.IsZero() && !event.OccurredAt.After(lastUpdated) {
 		return nil
 	}
-	action, _, delta, err := w.service.repo.SetAction(ctx, event.UserID, event.VideoID, event.ActionType, event.Active, event.IdempotencyKey, version)
+
+	_, _, _, err = w.repo.SetAction(ctx, event.UserID, event.VideoID, event.ActionType, event.Active, event.IdempotencyKey)
 	// 入队后视频已删除或消息类型无效，重复入队无法恢复。数据库故障仍由 MQ 重试。
 	if errors.Is(err, domaininteraction.ErrVideoNotFound) || errors.Is(err, domaininteraction.ErrInvalidActionType) {
 		err = nil
-	}
-	if err == nil && event.EffectsOnCommit && action != nil {
-		err = w.service.recordActionChange(ctx, action, delta, event.OccurredAt)
-		// 通知失败后 MQ 重投，行为版本已提交。按原事件 ID 补通知，不重复计分。
-		if delta == 0 && event.Redelivered && action.Version == version && action.Active() && action.ActionType == domaininteraction.ActionTypeLike {
-			err = w.service.notifyLike(ctx, action)
-		}
-	}
-	if w.cache != nil && (err == nil || action != nil) {
-		// 缓存清理失败时由短 TTL 兜底，无需重复消费。
-		_ = w.cache.ClearAction(ctx, event)
 	}
 	return err
 }

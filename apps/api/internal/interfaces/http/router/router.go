@@ -128,12 +128,8 @@ func Register(g *gin.Engine, cfg *infraconfig.Config, db *sql.DB) error {
 			exposureOptions = append(exposureOptions, applicationexposure.WithViewEventPublisher(rabbitMQ))
 		}
 	}
-	if feedCache != nil {
-		var publisher applicationinteraction.ActionEventPublisher
-		if rabbitMQ != nil {
-			publisher = rabbitMQ
-		}
-		interactionOptions = append(interactionOptions, applicationinteraction.WithAsyncActionPipeline(feedCache, publisher))
+	if feedCache != nil && rabbitMQ != nil {
+		interactionOptions = append(interactionOptions, applicationinteraction.WithAsyncActionPipeline(feedCache, rabbitMQ))
 	}
 	messageWriter := applicationmessage.NewMessageWriter(messageService)
 	interactionOptions = append(interactionOptions, applicationinteraction.WithMessageWriter(messageWriter))

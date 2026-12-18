@@ -1,17 +1,21 @@
 package domaininteraction
 
 import "context"
+import "time"
 
 // Repository 定义互动领域需要的持久化能力。
 type Repository interface {
-	// GetActionSnapshot 同时读取已提交的用户状态、计数和下一版的起点。
-	GetActionSnapshot(ctx context.Context, userID, videoID int64, actionType string) (*ActionSnapshot, error)
+	// GetVideoStat 读取公开视频当前互动计数。
+	GetVideoStat(ctx context.Context, videoID int64) (*VideoStat, error)
 	// GetVideoAuthorID 读取公开视频作者，用于互动通知。
 	GetVideoAuthorID(ctx context.Context, videoID int64) (int64, error)
 	// GetUserProfile 读取触发互动的用户展示资料。
 	GetUserProfile(ctx context.Context, userID int64) (*UserProfile, error)
 	// SetAction 设置点赞或收藏状态，并返回最新统计值。
-	SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, version int64) (*Action, int, int, error)
+	SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*Action, int, int, error)
+	// GetLastActionUpdateTime 读取用户对某视频某行为类型的最后更新时间，用于 MQ 消费端丢弃过期事件。
+	// 记录不存在时返回 zero time 和 nil error。
+	GetLastActionUpdateTime(ctx context.Context, userID int64, videoID int64, actionType string) (time.Time, error)
 	// CreateComment 创建评论并返回视频最新评论数。
 	CreateComment(ctx context.Context, comment *Comment) (*Comment, int, int, error)
 	// FindCommentByUserAndIdempotencyKey 用于评论创建接口的幂等重放。

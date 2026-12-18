@@ -157,6 +157,8 @@ sequenceDiagram
   participant Repo as GORM Repository
   participant DB as MySQL
   participant Redis as Redis
+  participant MQ as RabbitMQ
+  participant W as Worker
   participant FS as uploads
 
   C->>R: POST /api/users
@@ -200,7 +202,7 @@ sequenceDiagram
   S->>Repo: ListTimelinePage
   Repo->>DB: SELECT video_id, published_at
   DB-->>Repo: 返回轻量页
-  S->>Redis: MGET video:card / video:stat
+  S->>Redis: MGET 视频卡片，HMGET 视频计数
   S->>Repo: BatchGetFeedCards / BatchGetFeedStats
   Repo->>DB: 批量回源缺失卡片和计数
   Repo-->>S: 返回缺失数据
@@ -209,9 +211,20 @@ sequenceDiagram
 
   C->>R: PUT /api/videos/{videoId}/like
   R->>H: Interaction.Like
-  H->>S: SetAction
-  S->>Repo: 更新互动和 video_stat
-  S->>Redis: ZINCRBY feed:hot:minute:v1:{minute}
+  H->>S: Like
+  S->>Repo: GetVideoStat 校验视频并读总数
+  S->>Redis: Lua 更新个人状态与视频计数
+  alt 状态变化且投递成功
+    S->>MQ: 投递目标状态并等待发布确认
+    MQ-->>S: 确认收件
+    S->>Redis: 记录热榜增量
+    MQ-->>W: 消费行为事件
+    W->>Repo: 检查时间，事务写入行为与计数
+  else Redis 写入或消息发布失败
+    S->>Repo: 同步 SetAction
+  else 状态未变化
+    S-->>H: 返回现有状态和计数
+  end
 
   C->>R: GET /api/feed-items?scene=hot&limit=10
   R->>H: Feed.ListFeedItems

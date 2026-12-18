@@ -23,7 +23,7 @@ func TestActionBacklogKeepsLatestIntent(t *testing.T) {
 	for i, event := range pipeline.events {
 		event.OccurredAt = time.Now().Add(-time.Hour + time.Duration(i)*time.Second)
 	}
-	if err := applicationinteraction.NewActionWorker(repo, pipeline, pipeline).Start(ctx); err != nil {
+	if err := applicationinteraction.NewActionWorker(repo, pipeline).Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := repo.ActionCountForTest(1001, domaininteraction.ActionTypeLike); got != 0 {
@@ -34,7 +34,7 @@ func TestActionBacklogKeepsLatestIntent(t *testing.T) {
 func TestActionColdCancellation(t *testing.T) {
 	ctx := context.Background()
 	repo, pipeline := newMemoryInteractionRepo(), newMemoryActionPipeline()
-	if _, _, _, err := repo.SetAction(ctx, 42, 1001, domaininteraction.ActionTypeFavorite, true, "A", 1); err != nil {
+	if _, _, _, err := repo.SetAction(ctx, 42, 1001, domaininteraction.ActionTypeFavorite, true, "A"); err != nil {
 		t.Fatal(err)
 	}
 	svc := applicationinteraction.New(repo, applicationinteraction.WithAsyncActionPipeline(pipeline, pipeline))
@@ -45,7 +45,7 @@ func TestActionColdCancellation(t *testing.T) {
 	if got.Active || got.FavoriteCount != 0 {
 		t.Errorf("cold cancellation: %+v, want inactive/count 0", got)
 	}
-	if err := applicationinteraction.NewActionWorker(repo, pipeline, pipeline).Start(ctx); err != nil {
+	if err := applicationinteraction.NewActionWorker(repo, pipeline).Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := repo.ActionCountForTest(1001, domaininteraction.ActionTypeFavorite); got != 0 {

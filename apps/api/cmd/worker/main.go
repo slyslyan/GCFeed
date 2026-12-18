@@ -8,7 +8,6 @@ import (
 	"syscall"
 
 	applicationinteraction "GCFeed/internal/application/interaction"
-	applicationmessage "GCFeed/internal/application/message"
 	applicationvideo "GCFeed/internal/application/video"
 	infracache "GCFeed/internal/infra/cache"
 	infraconfig "GCFeed/internal/infra/config"
@@ -17,7 +16,6 @@ import (
 	inframq "GCFeed/internal/infra/mq"
 	infrafeed "GCFeed/internal/infra/persistence/feed"
 	infrainteraction "GCFeed/internal/infra/persistence/interaction"
-	inframessage "GCFeed/internal/infra/persistence/message"
 	migration "GCFeed/internal/infra/persistence/migration"
 	infravideo "GCFeed/internal/infra/persistence/video"
 
@@ -86,9 +84,7 @@ func startWorkers(ctx context.Context, cfg *infraconfig.Config, gormDB *gorm.DB,
 	feedCache := infracache.NewFeedCache(redisClient)
 
 	interactionRepo := infrainteraction.New(gormDB)
-	messageWriter := applicationmessage.NewMessageWriter(applicationmessage.New(inframessage.New(gormDB)))
-	actionWorker := applicationinteraction.NewActionWorker(interactionRepo, rabbitMQ, feedCache,
-		applicationinteraction.WithHotScoreRecorder(feedCache), applicationinteraction.WithMessageWriter(messageWriter))
+	actionWorker := applicationinteraction.NewActionWorker(interactionRepo, rabbitMQ)
 	if err := actionWorker.Start(ctx); err != nil {
 		return err
 	}

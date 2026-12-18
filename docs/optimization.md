@@ -37,9 +37,9 @@ Redis 用于读性能和短期状态，RabbitMQ 用于削峰和异步落库，My
 | 编号 | 问题 | 策略 | 验收指标 |
 | --- | --- | --- | --- |
 | P0-01 | Timeline 首页大量访问 | 页缓存、短 TTL、singleflight 回源 | 首页 P95 响应稳定在可接受范围 |
-| P0-02 | Feed 卡片组装慢 | 页缓存只存 ID，卡片和计数批量 MGET | 单页查询减少 N+1 回源 |
+| P0-02 | Feed 卡片组装慢 | 页缓存只存 ID，批量读取卡片和计数 | 单页查询减少 N+1 回源 |
 | P0-03 | 分页重复和漏数 | 游标携带排序字段，稳定排序 | 翻页结果无重复且顺序稳定 |
-| P0-04 | 数据库缓存一致性偏差 | 写事实表，缓存短 TTL，异步更新 | 计数最终一致，缓存异常可回源 |
+| P0-04 | 数据库缓存一致性偏差 | 事务写行为和计数，缓存缺失时回源 | 分开排查消费延迟和事件丢失 |
 | P0-05 | 并发点赞收藏评论 | Redis 快速状态、RabbitMQ 异步落库、幂等键 | 重复请求计数稳定 |
 | P0-06 | 大 V 发布放大 | 粉丝数阈值、异步 fanout、懒加载补偿 | 发布接口不被粉丝量线性拖慢 |
 | P0-07 | 热门视频热 key | 分钟桶 ZSET、窗口合并、短期窗口缓存 | Hot 查询避免集中打 MySQL |
@@ -53,7 +53,7 @@ Redis 用于读性能和短期状态，RabbitMQ 用于削峰和异步落库，My
 - `feed:page:v1:timeline:limit:{limit}:first` 保存首页排序结果。
 - `feed:page:v1:timeline:limit:{limit}:cursor:{cursorHash}` 保存后续页。
 - 页缓存只保存 `video_id` 和排序字段。
-- Feed Service 通过批量 MGET 读取 `video:card` 和 `video:stat`。
+- Feed Service 通过 MGET 读取卡片，按视频用 HMGET 批量读取计数。
 - 回源时使用 singleflight 合并同 key 请求。
 
 推荐 TTL：
@@ -63,7 +63,7 @@ Redis 用于读性能和短期状态，RabbitMQ 用于削峰和异步落库，My
 | 首页页缓存 | 5 秒 + 抖动 |
 | 后续页缓存 | 45 秒 + 抖动 |
 | 视频卡片 | 15 分钟 |
-| 视频计数 | 15 秒 |
+| 视频计数 | Feed 回填新键时为 15 秒，互动脚本执行后重设为 24 小时 |
 
 ## 5. Feed 卡片组装
 
@@ -106,30 +106,21 @@ Redis 用于读性能和短期状态，RabbitMQ 用于削峰和异步落库，My
 
 原则：
 
-- MySQL 保存最终事实。
-- Redis 保存短期状态、热榜和读缓存。
-- 写路径优先保证事实安全。
-- 读路径允许短 TTL 偏差。
-
-互动写入：
+MySQL 保存已提交的行为与总数。Feed 按钮读取个人行为，视频总数优先从 Redis 获取。评论同步提交，点赞与收藏的异步路径如下。
 
 ```text
-HTTP Handler
-  -> Interaction Service
-  -> Redis 行为状态和实时计数
-  -> RabbitMQ ActionChangedEvent
-  -> Worker
-  -> MySQL interaction_action / interaction_comment / video_stat
+API → MySQL 校验视频并读总数 → Lua 更新个人状态与计数
+    → 有变化时向 RabbitMQ 投递目标状态 → 收到确认后处理热榜及点赞通知
+Worker → 检查事件时间 → 同一事务更新 interaction_action 和 video_stat
 ```
 
-异常处理：
-
-| 异常 | 处理 |
+| 情况 | 处理及限制 |
 | --- | --- |
-| Redis 不可用 | 降级为 MySQL 路径或返回可识别错误 |
-| RabbitMQ 投递失败 | 保留同步写入能力或记录失败任务 |
-| Worker 重复消费 | 使用唯一键和幂等键保证安全 |
-| 缓存计数偏差 | TTL 过期后回源修正 |
+| Redis 操作失败或消息未获确认 | 用相同幂等键同步写 MySQL，已执行的 Lua 不会回滚 |
+| 重复点赞 | 以原状态和目标状态的差值更新总数 |
+| 队列积压 | 取消事件可能早于前一次点赞的落库时间而被跳过 |
+| 个人状态键丢失 | 取消可能被识别为无变化，不再发消息 |
+| 总数缓存缺失 | Feed 回源数据库，无法恢复已漏掉的事件 |
 
 ## 8. 发布放大
 

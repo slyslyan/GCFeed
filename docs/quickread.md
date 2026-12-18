@@ -193,16 +193,15 @@ DELETE /api/videos/{videoId}/favorite
 ```text
 HTTP Handler
   -> Interaction Service
-  -> MySQL 读视频状态、用户行为、版本和当前计数
-  -> Redis Lua 原子更新视频 Hash 内的在途状态与计数
-  -> RabbitMQ 确认收件后返回，发布失败则同步写库
-  -> Worker 在事务中检查版本，更新 interaction_action 和 video_stat
-  -> 清理对应版本的在途记录，最后一条完成后失效缓存
+  -> MySQL 校验视频已发布并读取总数
+  -> Redis Lua 原子更新个人状态和视频总数
+  -> 有变化时向 RabbitMQ 投递目标状态，确认后由 API 处理热榜和点赞通知
+  -> Worker 检查事件时间，在同一事务中写 interaction_action 和 video_stat
 ```
 
-单视频 Hash 为 `video:stat:v2:{video_id}`。默认交换机为 `gcfeed.interaction`，路由键为 `interaction.action_changed.v2`，队列为 `gcfeed.interaction.action_changed.v2`。新 Worker 兼容旧队列。
+每个视频一份计数 Hash，个人状态另存。Redis 写入或投递失败时同步写库。默认交换机为 `gcfeed.interaction`，路由键为 `interaction.action_changed`，队列为 `gcfeed.interaction.action_changed`。
 
-MySQL 保存最终状态和计数。Redis 临时计数可能领先或落后，清理失败时由固定 15 秒的缓存有效期兜底。详见[互动模块](modules/interaction.md)。
+MySQL 记录已提交的行为和计数。积压时可能漏掉取消操作，个人状态键丢失后也可能无法取消。详见[互动模块](modules/interaction.md)。
 
 ### 4.6 CPU 双塔推荐链路
 

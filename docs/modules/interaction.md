@@ -2,7 +2,7 @@
 
 ## 1. 模块职责
 
-互动模块负责用户对视频的点赞、收藏和评论能力，并同步维护视频统计表。
+互动模块处理点赞、收藏和评论。点赞、收藏支持异步落库，评论同步写库。
 
 模块边界：
 
@@ -128,22 +128,24 @@ apps/api/internal/interfaces/http/interaction/
 
 ### 3.3 异步落库
 
-接口通过一条 SQL 校验视频并读取该用户的互动状态、已提交版本和计数。Redis Lua 优先使用较新的在途状态，只有有效状态切换才改变计数。RabbitMQ 收到持久化消息并确认后，接口无需等待 Worker 的写事务。Redis 不可用或发布确认失败时，同步写 MySQL。数据库读写失败时返回错误。
+1. 异步路径每次先读 MySQL，校验视频已发布并取三个总数。该查询不读取用户的点赞或收藏状态。
+2. Redis Lua 读取个人状态，遇到相同的非空幂等键时沿用上次结果。首次生效加一，已生效再取消减一，其余变化量为零。用 `HSETNX` 从 MySQL 补齐缺失的计数字段，再用 `HINCRBY` 更新对应总数，下限为零。
+3. 只有变化量非零才投递目标状态。API 等待 RabbitMQ 确认收件，随后尝试更新热榜，新增点赞还会尝试通知作者。返回的状态和总数来自 Redis，无需等待 Worker 提交事务。评论只更新已缓存的评论数。
+4. 未启用异步依赖时直接写库。Redis 操作或消息发布失败时，用同一幂等键同步写 MySQL。确认超时仍有可能已经投递成功。初始查询或同步写入失败会返回错误，已执行的 Lua 操作不会回滚。
 
-每条消息携带目标状态和版本。版本以数据库微秒时间和已提交版本加一的较大值为起点，Lua 遇到更新的在途记录时继续递增。Worker 在事务内先锁定视频行，再读取该用户的行为并比较版本，忽略旧版或同版消息，按数据库里实际发生的状态变化更新总数。先到的取消即使不减计数也保存版本，迟到的点赞无法覆盖它。
+| 对象 | 示例或默认名称 | 内容与有效期 |
+| --- | --- | --- |
+| 个人状态 Hash | `interaction:action:v1:42:101:like` | 按用户、视频和行为区分，收藏后缀为 `favorite`。保存 `status`、`idempotency_key`、`updated_at`，脚本执行时续期 30 天 |
+| 视频计数 Hash | `video:stat:v2:101` | 每个视频一份，含 `like_count`、`favorite_count` 和 `comment_count`。Feed 回填新键时保留 15 秒，互动脚本将有效期重设为 24 小时 |
+| Exchange | `gcfeed.interaction` | topic |
+| Queue | `gcfeed.interaction.action_changed` | 由互动 Worker 消费 |
+| Routing key | `interaction.action_changed` | 消息包含目标状态、幂等键和事件时间 |
 
-同一视频的行为写入都经过视频行锁。获取该锁后才执行事务内的首次普通读，可看到前一事务已提交的行为。若对尚不存在的行为用 `SELECT ... FOR UPDATE`，MySQL 默认隔离级别下，不同视频的首次互动可能锁住同一个唯一索引间隙，并在插入时发生死锁。
+**读写边界。** Feed 从 Redis 读取总数，缺失时回源 MySQL，当前用户的按钮状态来自 MySQL。排查时先看队列积压，再核对已提交的 `interaction_action` 和 `video_stat`。缓存过期能让总数重新回源，无法补发缺失的事件。
 
-每个视频只有一个 Hash，包含三项计数和在途的 `like:{uid}`、`favorite:{uid}`。Feed 仅读三个计数字段，当前用户是否点过赞或收藏取自 MySQL。事务提交后清除不晚于本次操作的临时字段，全部操作完成后删除计数缓存。缓存固定 15 秒过期，读取缺失时回源 MySQL。队列积压可能超过缓存有效期，短期内按钮和总数可能不同。
+**已知限制。** 队列积压时，先点赞后取消，即使依次消费，取消事件的发生时间也可能早于点赞的落库时间，导致取消被跳过。个人状态键丢失时，Lua 可能把取消收藏判为无变化，因而不发消息。两种情况都可能使 MySQL 中的已提交状态偏离用户最后一次操作。
 
-| 对象 | 默认名称 |
-| --- | --- |
-| 视频互动 Hash | `video:stat:v2:{video_id}` |
-| Exchange | `gcfeed.interaction` |
-| Queue | `gcfeed.interaction.action_changed.v2` |
-| Routing key | `interaction.action_changed.v2` |
-
-滚动发布先更新 API，再更新 Worker。新队列暂存带版本的消息，新 Worker 同时消费旧队列，对无版本的旧消息使用事件时间兼容。
+**切换前检查。** 若旧部署使用带版本后缀的队列，先停止旧生产者并让旧 Worker 消费完积压，再切换 API 与 Worker。当前 Worker 只消费配置的互动队列，不会自动接管其他队列。
 
 ### 3.4 发表评论
 
@@ -266,7 +268,6 @@ apps/api/internal/interfaces/http/interaction/
 | `video_id` | BIGINT | NOT NULL | 视频ID |
 | `action_type` | VARCHAR(16) | NOT NULL | `LIKE` / `FAVORITE` |
 | `status` | TINYINT | NOT NULL, DEFAULT 1 | 1有效/2取消 |
-| `action_version` | BIGINT | NOT NULL, DEFAULT 0 | 最近一次落库的业务版本 |
 | `idempotency_key` | VARCHAR(128) | NULLABLE | 最近一次写入幂等键 |
 | `created_at` | DATETIME | NOT NULL | 创建时间 |
 | `updated_at` | DATETIME | NOT NULL | 更新时间 |
@@ -329,15 +330,10 @@ apps/api/internal/interfaces/http/interaction/
 
 ### 6.1 点赞和收藏状态变更
 
-处理流程：
-
-1. 校验登录用户和 `video_id`。
-2. 查询视频，视频状态为 `Published` 时允许互动。
-3. 按 `user_id + video_id + action_type` 加锁查询行为记录，忽略不高于已提交版本的消息。
-4. `PUT` 请求将行为记录更新为 `status = 1`，首次生效时对应计数字段加 1。
-5. `DELETE` 请求将行为记录更新为 `status = 2`，首次取消时对应计数字段减 1。
-6. 记录缺失且收到 `DELETE` 请求时创建 `status = 2` 记录，计数保持稳定。
-7. 在同一事务内提交行为记录和 `video_stat` 计数更新。
+1. Worker 在事务前读取该用户、视频和行为对应的 `updated_at`。查询成功且时间非零时，忽略发生时间不晚于它的消息。查询失败则继续尝试写库。同步路径直接执行写事务。
+2. 事务先锁定已发布的视频行，随后普通查询 `(user_id, video_id, action_type)` 对应的行为。这样可串行化同一视频的写入，避免首次互动时对不存在的行为加间隙锁引起的插入死锁。
+3. 最近一次非空幂等键相同则沿用已有结果。按库中实际状态计算变化量，生效为 `status = 1`，取消为 `status = 2`。首次收到取消也会保留取消记录，总数不变。
+4. 同一事务内写入行为，锁定并更新 `video_stat`。失败则回滚。Worker 成功后确认消息，不清除个人状态或视频计数缓存。
 
 计数字段映射：
 

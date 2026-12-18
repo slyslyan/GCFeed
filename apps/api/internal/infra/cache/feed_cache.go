@@ -24,8 +24,8 @@ const hotMinuteBucketTTL = 2 * time.Hour
 const hotWindowCacheTTL = 2 * time.Minute
 const hotSnapshotTTL = 30 * time.Minute
 
-// 计数用固定窗口，热点视频持续写入也不会让旧数据无限续期。
-const actionStatTTL = 15 * time.Second
+const actionStateTTL = 30 * 24 * time.Hour
+const actionStatTTL = 24 * time.Hour
 const followingIndexKeyTTL = 30 * 24 * time.Hour
 
 // 删除标记 TTL 必须大于卡片缓存 TTL(15 分钟),否则标记先过期会重现残留窗口。
@@ -180,7 +180,7 @@ func (c *FeedCache) FilterDeletedVideos(ctx context.Context, videoIDs []int64) (
 	return deleted, nil
 }
 
-// GetStats 每条视频只读三个计数字段，不读取其他用户的临时操作。
+// GetStats 批量读取每条视频的点赞、收藏和评论总数。
 func (c *FeedCache) GetStats(ctx context.Context, videoIDs []int64) (map[int64]*domainfeed.FeedStat, error) {
 	stats := make(map[int64]*domainfeed.FeedStat, len(videoIDs))
 	if len(videoIDs) == 0 {
@@ -455,109 +455,68 @@ func (c *FeedCache) ListHotSnapshotPage(ctx context.Context, owner string, curso
 	return items, nil
 }
 
-// 单个视频一个 Hash。除三个总数外，每个在途用户行为暂存一条 [版本, 状态, 幂等键, 已投递]。
-// 版本是微秒量级的整数，JSON 中用十进制字符串，避免 cjson 的有效数字截断。
+// 每个用户单独保存行为状态，同一视频的点赞、收藏共用 Feed 读取的计数 Hash。
 var actionStateScript = redis.NewScript(`
-local key, actor, counter = KEYS[1], ARGV[1], ARGV[2]
-local target, idem = tonumber(ARGV[3]), ARGV[4]
-local committed, status, lastKey = tonumber(ARGV[5]), tonumber(ARGV[6]), ARGV[7]
-local nextVersion = tonumber(ARGV[8])
-local values = redis.call('HMGET', key, actor, 'like_count', 'favorite_count')
-local likes = tonumber(values[2]) or tonumber(ARGV[9])
-local favorites = tonumber(values[3]) or tonumber(ARGV[10])
-local pending = values[1] and cjson.decode(values[1])
-if pending and tonumber(pending[1]) > committed then
-    status, lastKey = pending[2], pending[3]
-    nextVersion = math.max(nextVersion, tonumber(pending[1]) + 1)
-    if status == target or (idem ~= '' and idem == lastKey) then
-        -- 上一次未确认投递时，重试沿用原版本和目标状态，不重复计分。
-        local retry = pending[4] and 0 or tonumber(pending[1])
-        return {status, 0, likes, favorites, retry, lastKey}
-    end
-elseif idem ~= '' and idem == lastKey then
-    return {status, 0, likes, favorites, 0, lastKey}
+local state, stat = KEYS[1], KEYS[2]
+local target, idem, counter = tonumber(ARGV[1]), ARGV[2], ARGV[3]
+local last = redis.call('HMGET', state, 'status', 'idempotency_key')
+local status = tonumber(last[1]) or 0
+local delta = 0
+if idem ~= '' and idem == last[2] then
+    target = status
+elseif target == 1 and status ~= 1 then
+    delta = 1
+elseif target ~= 1 and status == 1 then
+    delta = -1
 end
 
-local delta = (target == 1 and 1 or 0) - (status == 1 and 1 or 0)
-if counter == 'like_count' then
-    likes = math.max(0, likes + delta)
-else
-    favorites = math.max(0, favorites + delta)
+redis.call('HSETNX', stat, 'like_count', ARGV[4])
+redis.call('HSETNX', stat, 'favorite_count', ARGV[5])
+redis.call('HSETNX', stat, 'comment_count', ARGV[6])
+if delta ~= 0 and redis.call('HINCRBY', stat, counter, delta) < 0 then
+    redis.call('HSET', stat, counter, 0)
 end
--- 冷缓存下即使增量为零也需要投递目标状态，防止更早的在途消息随后生效。
-local state = cjson.encode({string.format('%.0f', nextVersion), target, idem, false})
-redis.call('HSET', key, actor, state, 'like_count', likes, 'favorite_count', favorites)
-redis.call('HSETNX', key, 'comment_count', ARGV[11])
-if redis.call('PTTL', key) == -1 then redis.call('EXPIRE', key, ARGV[12]) end
-return {target, delta, likes, favorites, nextVersion, idem}
+redis.call('EXPIRE', stat, ARGV[7])
+redis.call('HSET', state, 'status', target, 'idempotency_key', idem, 'updated_at', ARGV[8])
+redis.call('EXPIRE', state, ARGV[9])
+
+local counts = redis.call('HMGET', stat, 'like_count', 'favorite_count')
+return {target, delta, counts[1], counts[2]}
 `)
 
-func actionField(userID int64, actionType string) string {
-	return strings.ToLower(actionType) + ":" + strconv.FormatInt(userID, 10)
+func interactionActionKey(userID int64, videoID int64, actionType string) string {
+	return fmt.Sprintf("interaction:action:v1:%d:%d:%s", userID, videoID, strings.ToLower(actionType))
 }
 
-func (c *FeedCache) SetActionState(ctx context.Context, userID, videoID int64, actionType string, active bool, idempotencyKey string, snapshot *domaininteraction.ActionSnapshot) (*applicationinteraction.ActionStateResult, error) {
+func (c *FeedCache) SetActionState(ctx context.Context, userID, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*applicationinteraction.ActionStateResult, error) {
+	actionType, err := domaininteraction.NormalizeActionType(actionType)
+	if err != nil {
+		return nil, err
+	}
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
 	target := domaininteraction.ActionStatusCanceled
 	if active {
 		target = domaininteraction.ActionStatusActive
 	}
-	field := actionField(userID, actionType)
-	values, err := actionStateScript.Run(ctx, c.client, []string{feedStatKey(videoID)},
-		field, strings.ToLower(actionType)+"_count", target, idempotencyKey,
-		snapshot.Version, snapshot.Status, snapshot.IdempotencyKey, snapshot.NextVersion,
-		snapshot.LikeCount, snapshot.FavoriteCount, snapshot.CommentCount, int(actionStatTTL/time.Second)).Slice()
+	if initialStat == nil {
+		initialStat = &domaininteraction.VideoStat{}
+	}
+	keys := []string{interactionActionKey(userID, videoID, actionType), feedStatKey(videoID)}
+	values, err := actionStateScript.Run(ctx, c.client, keys,
+		target, idempotencyKey, strings.ToLower(actionType)+"_count",
+		initialStat.LikeCount, initialStat.FavoriteCount, initialStat.CommentCount,
+		int(actionStatTTL/time.Second), time.Now().UTC().Format(time.RFC3339Nano), int(actionStateTTL/time.Second),
+	).Int64Slice()
 	if err != nil {
 		return nil, err
 	}
-	if len(values) != 6 {
+	if len(values) != 4 {
 		return nil, fmt.Errorf("unexpected action response length: %d", len(values))
 	}
-	var nums [5]int64
-	for i := range nums {
-		v, ok := values[i].(int64)
-		if !ok {
-			return nil, fmt.Errorf("invalid action state value at %d", i)
-		}
-		nums[i] = v
-	}
-	key, ok := values[5].(string)
-	if !ok {
-		return nil, fmt.Errorf("invalid action idempotency key")
-	}
 	return &applicationinteraction.ActionStateResult{
-		VideoID: videoID, ActionType: actionType, Active: nums[0] == domaininteraction.ActionStatusActive, Delta: int(nums[1]),
-		LikeCount: int(nums[2]), FavoriteCount: int(nums[3]), Version: nums[4], IdempotencyKey: key,
+		VideoID: videoID, ActionType: actionType, Active: values[0] == domaininteraction.ActionStatusActive,
+		Delta: int(values[1]), LikeCount: int(values[2]), FavoriteCount: int(values[3]), IdempotencyKey: idempotencyKey,
 	}, nil
-}
-
-// 消息确认和落库回调都可能晚于下一次操作。只允许同一版确认，旧回调不能清除新状态。
-var finishActionScript = redis.NewScript(`
-local state = redis.call('HGET',KEYS[1],ARGV[1])
-if state then
-    local previous = cjson.decode(state)
-    if ARGV[3] == 'published' then
-        if previous[1] == ARGV[2] then
-            previous[4] = true
-            redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(previous))
-        end
-        return 1
-    end
-    if tonumber(previous[1]) > tonumber(ARGV[2]) then return 0 end
-    redis.call('HDEL',KEYS[1],ARGV[1])
-end
--- 没有其他在途操作时让下一次读取从 MySQL 取最新累计值。
-if ARGV[3] == 'clear' and redis.call('HLEN',KEYS[1]) == 3 then
-    redis.call('DEL',KEYS[1])
-end
-return 1
-`)
-
-func (c *FeedCache) MarkActionPublished(ctx context.Context, event *applicationinteraction.ActionChangedEvent) error {
-	return finishActionScript.Run(ctx, c.client, []string{feedStatKey(event.VideoID)}, actionField(event.UserID, event.ActionType), event.Version, "published").Err()
-}
-
-func (c *FeedCache) ClearAction(ctx context.Context, event *applicationinteraction.ActionChangedEvent) error {
-	return finishActionScript.Run(ctx, c.client, []string{feedStatKey(event.VideoID)}, actionField(event.UserID, event.ActionType), event.Version, "clear").Err()
 }
 
 func cacheKeys(videoIDs []int64, build func(int64) string) []string {

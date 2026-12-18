@@ -36,7 +36,7 @@ func testBroker(t *testing.T) *RabbitMQ {
 	t.Cleanup(func() {
 		ch, e := broker.conn.Channel()
 		if e == nil {
-			for _, q := range []string{cfg.ActionChangedQueue, cfg.ActionChangedQueue + ".v2", cfg.ActionChangedQueue + actionVersionSuffix, cfg.VideoPublishedQueue, cfg.ViewEventRecordedQueue} {
+			for _, q := range []string{cfg.ActionChangedQueue, cfg.VideoPublishedQueue, cfg.ViewEventRecordedQueue} {
 				_, _ = ch.QueueDelete(q, false, false, false)
 			}
 			for _, x := range []string{cfg.InteractionExchange, cfg.VideoExchange, cfg.ExposureExchange} {
@@ -56,7 +56,7 @@ func TestPublishRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ch.Close()
-	if err = ch.QueueUnbind(cfg.ActionChangedQueue+actionVersionSuffix, cfg.ActionChangedRouting+actionVersionSuffix, cfg.InteractionExchange, nil); err != nil {
+	if err = ch.QueueUnbind(cfg.ActionChangedQueue, cfg.ActionChangedRouting, cfg.InteractionExchange, nil); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -74,10 +74,10 @@ func TestPublishRouting(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if err = ch.QueueBind(cfg.ActionChangedQueue+actionVersionSuffix, cfg.ActionChangedRouting+actionVersionSuffix, cfg.InteractionExchange, false, nil); err != nil {
+	if err = ch.QueueBind(cfg.ActionChangedQueue, cfg.ActionChangedRouting, cfg.InteractionExchange, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err = r.PublishActionChanged(ctx, &interaction.ActionChangedEvent{EventID: "retry", Version: 7}); err != nil {
+	if err = r.PublishActionChanged(ctx, &interaction.ActionChangedEvent{EventID: "retry"}); err != nil {
 		t.Fatalf("routing restored: %v", err)
 	}
 	if err = ch.QueueUnbind(cfg.VideoPublishedQueue, cfg.VideoPublishedRouting, cfg.VideoExchange, nil); err != nil {

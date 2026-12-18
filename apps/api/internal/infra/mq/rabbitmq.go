@@ -20,12 +20,6 @@ import (
 const defaultInteractionExchange = "gcfeed.interaction"
 const defaultActionChangedQueue = "gcfeed.interaction.action_changed"
 const defaultActionChangedRouting = "interaction.action_changed"
-
-// 滚动发布时旧 Worker 只会落库，不能消费需要提交后处理的新版消息。
-const actionVersionSuffix = ".v3"
-
-var actionSuffixes = []string{"", ".v2", actionVersionSuffix}
-
 const defaultVideoExchange = "gcfeed.video"
 const defaultVideoPublishedQueue = "gcfeed.video.published"
 const defaultVideoEmbeddingQueue = "gcfeed.video.embedding"
@@ -199,7 +193,7 @@ func (r *RabbitMQ) PublishActionChanged(ctx context.Context, event *applicationi
 	if event == nil {
 		return nil
 	}
-	return r.publishConfirmed(ctx, r.config.InteractionExchange, r.config.ActionChangedRouting+actionVersionSuffix, event.EventID, event)
+	return r.publishConfirmed(ctx, r.config.InteractionExchange, r.config.ActionChangedRouting, event.EventID, event)
 }
 
 func (r *RabbitMQ) PublishVideoPublished(ctx context.Context, event *applicationvideo.PublishedEvent) error {
@@ -254,18 +248,9 @@ func requeue(ctx context.Context, delivery amqp.Delivery) {
 }
 
 func (r *RabbitMQ) ConsumeActionChanged(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
-	for _, suffix := range actionSuffixes {
-		if err := r.consumeActions(ctx, r.config.ActionChangedQueue+suffix, handler); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *RabbitMQ) consumeActions(ctx context.Context, queue string, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
 	deliveries, err := r.consumerChannel.ConsumeWithContext(
 		ctx,
-		queue,
+		r.config.ActionChangedQueue,
 		"",
 		false,
 		false,
@@ -287,7 +272,6 @@ func (r *RabbitMQ) consumeActions(ctx context.Context, queue string, handler fun
 				_ = delivery.Nack(false, false)
 				continue
 			}
-			event.Redelivered = delivery.Redelivered
 			if err := handler(ctx, &event); err != nil {
 				inframetrics.ObserveWorkerJob("mq_action_changed_consume", time.Since(start), err)
 				requeue(ctx, delivery)
@@ -394,14 +378,11 @@ func (r *RabbitMQ) ensureTopology() error {
 	); err != nil {
 		return err
 	}
-	for _, suffix := range actionSuffixes {
-		queue := r.config.ActionChangedQueue + suffix
-		if _, err := r.publishChannel.QueueDeclare(queue, true, false, false, false, nil); err != nil {
-			return err
-		}
-		if err := r.publishChannel.QueueBind(queue, r.config.ActionChangedRouting+suffix, r.config.InteractionExchange, false, nil); err != nil {
-			return err
-		}
+	if _, err := r.publishChannel.QueueDeclare(r.config.ActionChangedQueue, true, false, false, false, nil); err != nil {
+		return err
+	}
+	if err := r.publishChannel.QueueBind(r.config.ActionChangedQueue, r.config.ActionChangedRouting, r.config.InteractionExchange, false, nil); err != nil {
+		return err
 	}
 	if err := r.publishChannel.ExchangeDeclare(
 		r.config.VideoExchange,

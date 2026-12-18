@@ -135,7 +135,7 @@ CREATE INDEX idx_video_timeline ON video (status, published_at DESC, id DESC);
 | 首页 | 5 秒 + 抖动 |
 | 后续页 | 45 秒 + 抖动 |
 | 视频卡片 | 15 分钟 |
-| 视频计数 | 15 秒 |
+| 视频计数 | Feed 回填新键时为 15 秒，点赞或收藏脚本执行后重设为 24 小时 |
 
 缓存 key：
 

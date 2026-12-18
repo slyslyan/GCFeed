@@ -104,19 +104,15 @@ func TestSingleVideoActionHash(t *testing.T) {
 	defer client.Close()
 	ctx := context.Background()
 	cache := NewFeedCache(client)
-	const version = int64(1797566900123456)
 	const like = domaininteraction.ActionTypeLike
 	const favorite = domaininteraction.ActionTypeFavorite
 	videoID := time.Now().UnixMicro()
 	key := feedStatKey(videoID)
-	defer client.Del(ctx, key)
-	snapshot := &domaininteraction.ActionSnapshot{
-		VideoStat:   domaininteraction.VideoStat{VideoID: videoID, LikeCount: 20, FavoriteCount: 6, CommentCount: 3},
-		NextVersion: version,
-	}
+	defer client.Del(ctx, key, interactionActionKey(42, videoID, like), interactionActionKey(43, videoID, favorite), interactionActionKey(43, videoID, like))
+	initial := &domaininteraction.VideoStat{VideoID: videoID, LikeCount: 20, FavoriteCount: 6, CommentCount: 3}
 	write := func(uid int64, kind string, active bool, idem string) *applicationinteraction.ActionStateResult {
 		t.Helper()
-		result, err := cache.SetActionState(ctx, uid, videoID, kind, active, idem, snapshot)
+		result, err := cache.SetActionState(ctx, uid, videoID, kind, active, idem, initial)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,19 +130,13 @@ func TestSingleVideoActionHash(t *testing.T) {
 		}
 	}
 	first := write(42, like, true, "A")
-	if !first.Active || first.Version != version || first.LikeCount != 21 || first.Delta != 1 {
+	if !first.Active || first.LikeCount != 21 || first.Delta != 1 {
 		t.Fatalf("first %+v", first)
 	}
-	// 消息发送前退出，重试沿用版本；确认后不再投递。
-	retry := write(42, like, true, "A")
-	if retry.Version != version || retry.Delta != 0 {
+	if retry := write(42, like, true, "A"); retry.Delta != 0 || retry.LikeCount != 21 {
 		t.Fatalf("retry %+v", retry)
 	}
-	event := &applicationinteraction.ActionChangedEvent{UserID: 42, VideoID: videoID, ActionType: like, Version: version}
-	if err := cache.MarkActionPublished(ctx, event); err != nil {
-		t.Fatal(err)
-	}
-	if r := write(42, like, false, "A"); !r.Active || r.Delta != 0 || r.Version != 0 {
+	if r := write(42, like, false, "A"); !r.Active || r.Delta != 0 {
 		t.Fatalf("same key %+v", r)
 	}
 	// 旧回源和评论写入不能覆盖在途点赞；另一用户的收藏也不能被清掉。
@@ -161,46 +151,30 @@ func TestSingleVideoActionHash(t *testing.T) {
 		t.Fatalf("favorite %+v", f)
 	}
 	check(21, 7, 4)
-	if err := client.Expire(ctx, key, 5*time.Second).Err(); err != nil {
-		t.Fatal(err)
+	// 不同用户的赞直接累加到同一份总数，取消只影响本人的那一次。
+	if got := write(43, like, true, "C"); got.LikeCount != 22 || got.FavoriteCount != 7 {
+		t.Fatalf("second user %+v", got)
 	}
-	undo := write(42, like, false, "B")
-	if undo.Version != version+1 || undo.Delta != -1 || undo.Active {
+	if n, err := client.HLen(ctx, key).Result(); err != nil || n != 3 {
+		t.Fatalf("expected exactly three counter fields, got %d, err=%v", n, err)
+	}
+	if undo := write(42, like, false, "B"); undo.Delta != -1 || undo.Active || undo.LikeCount != 21 {
 		t.Fatalf("undo %+v", undo)
 	}
-	if ttl := client.PTTL(ctx, key).Val(); ttl <= 0 || ttl > 5*time.Second {
-		t.Fatalf("unexpected ttl %v", ttl)
-	}
-	if err := cache.ClearAction(ctx, event); err != nil {
+	check(21, 7, 4)
+	if err := client.Del(ctx, key).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.MarkActionPublished(ctx, event); err != nil {
-		t.Fatal(err)
+	// 视频统计过期但个人状态仍在，以已落库的统计重建，重复点赞不再增加。
+	initial.LikeCount, initial.FavoriteCount, initial.CommentCount = 21, 7, 4
+	if r := write(43, like, true, "C"); r.Delta != 0 || r.LikeCount != 21 {
+		t.Fatalf("rebuild %+v", r)
 	}
-	if r := write(42, like, false, "B"); r.Version != version+1 || r.Delta != 0 {
-		t.Fatalf("stale cleanup %+v", r)
-	}
-	check(20, 7, 4)
-	event.Version = undo.Version
-	if err := cache.ClearAction(ctx, event); err != nil {
-		t.Fatal(err)
-	}
-	check(20, 7, 4)
-	event.UserID, event.ActionType, event.Version = 43, favorite, f.Version
-	if err := cache.ClearAction(ctx, event); err != nil {
-		t.Fatal(err)
-	}
-	if n := client.Exists(ctx, key).Val(); n != 0 {
-		t.Fatal("last commit should evict the projected count")
-	}
-
-	// Redis 已过期，数据库仍有收藏。取消应从持久化的状态减一。
-	snapshot.Status, snapshot.Version, snapshot.NextVersion = domaininteraction.ActionStatusActive, version, version+2
-	snapshot.FavoriteCount = 7
+	check(21, 7, 4)
 	if r := write(43, favorite, false, "G"); r.Delta != -1 || r.FavoriteCount != 6 {
-		t.Fatalf("cold state %+v", r)
+		t.Fatalf("unfavorite %+v", r)
 	}
-	check(20, 6, 3)
+	check(21, 6, 4)
 }
 
 func TestConcurrentActionLua(t *testing.T) {
@@ -213,9 +187,9 @@ func TestConcurrentActionLua(t *testing.T) {
 	ctx := context.Background()
 	videoID := time.Now().UnixMicro()
 	key := feedStatKey(videoID)
-	defer client.Del(ctx, key)
+	defer client.Del(ctx, key, interactionActionKey(42, videoID, domaininteraction.ActionTypeLike), interactionActionKey(43, videoID, domaininteraction.ActionTypeFavorite))
 	cache := NewFeedCache(client)
-	snapshot := &domaininteraction.ActionSnapshot{VideoStat: domaininteraction.VideoStat{VideoID: videoID}, NextVersion: videoID}
+	initial := &domaininteraction.VideoStat{VideoID: videoID}
 	const workers = 32
 	var wg sync.WaitGroup
 	deltas := make(chan int, workers)
@@ -223,7 +197,7 @@ func TestConcurrentActionLua(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := cache.SetActionState(ctx, 42, videoID, domaininteraction.ActionTypeLike, true, "", snapshot)
+			r, err := cache.SetActionState(ctx, 42, videoID, domaininteraction.ActionTypeLike, true, "", initial)
 			if err != nil {
 				t.Error(err)
 				return
@@ -240,9 +214,9 @@ func TestConcurrentActionLua(t *testing.T) {
 	if total != 1 || client.HGet(ctx, key, "like_count").Val() != "1" {
 		t.Fatalf("duplicate concurrent likes, total %d", total)
 	}
-	// 从未收藏的用户取消，不改计数，但要留下版本屏障。
-	r, err := cache.SetActionState(ctx, 43, videoID, domaininteraction.ActionTypeFavorite, false, "Z", snapshot)
-	if err != nil || r.Active || r.Delta != 0 || r.FavoriteCount != 0 || r.Version == 0 {
+	// 从未收藏的用户取消，不改计数。
+	r, err := cache.SetActionState(ctx, 43, videoID, domaininteraction.ActionTypeFavorite, false, "Z", initial)
+	if err != nil || r.Active || r.Delta != 0 || r.FavoriteCount != 0 {
 		t.Fatalf("first cancel %+v err=%v", r, err)
 	}
 }
